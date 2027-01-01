@@ -1500,10 +1500,26 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       Menu.buildFromTemplate(items).popup();
     });  });
 
-  app.on('before-quit', () => {
-    devicesMgr?.dispose();
+  let quitting = false;
+  app.on('before-quit', (e) => {
+    if (quitting) return;
+    quitting = true;
     closeBrowsers();
+    engine?.send({ type: 'unload' });
     engine?.stop();
+    if (devicesMgr?.hasActiveRemote()) {
+      e.preventDefault();
+      if (win && !win.isDestroyed()) win.hide();
+      void Promise.race([
+        devicesMgr.shutdownAll(),
+        new Promise<void>((r) => setTimeout(r, 6000)),
+      ]).finally(() => {
+        engine?.killNow();
+        app.exit(0);
+      });
+    } else {
+      devicesMgr?.dispose();
+    }
   });
   app.on('will-quit', () => engine?.killNow());
   app.on('window-all-closed', () => app.quit());

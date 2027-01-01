@@ -2581,6 +2581,61 @@ export class DeviceManager extends EventEmitter {
     return { ok: false, title: 'Unknown delegate action', text: `Unknown action "${action}". Use start, wait, status, ask, or list.` };
   }
 
+  hasActiveRemote(): boolean {
+    for (const d of this.devices) {
+      if (d.type !== 'ssh') continue;
+      const r = this.rt.get(d.id);
+      if (!r) continue;
+      if (r.status === 'loaded' || r.status === 'busy' || r.status === 'loading' || r.status === 'downloading' || r.lmx || r.tunnel || r.dlCtrl) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async shutdownAll(): Promise<void> {
+    for (const t of this.tasks.values()) {
+      if (t.status === 'running') t.abort.abort();
+    }
+    const jobs: Promise<unknown>[] = [];
+    for (const d of this.devices) {
+      const r = this.rt.get(d.id);
+      if (!r) continue;
+      if (r.dlCtrl) {
+        const ctrl = r.dlCtrl;
+        r.dlCtrl = null;
+        ctrl.abort.abort();
+        try { ctrl.req?.destroy(); } catch {}
+        try { ctrl.proc?.kill(); } catch {}
+        r.download = null;
+        if (d.type === 'ssh') jobs.push(this.cleanupIncompleteDownload(d, ctrl));
+      }
+      const needsRemoteStop = d.type === 'ssh' && d.ssh && (
+        r.status === 'loaded' || r.status === 'busy' || r.status === 'loading' || r.lmx !== null || r.tunnel !== null
+      );
+      if (r.lmx) {
+        const cli = r.lmx;
+        r.lmx = null;
+        r.lmxModel = null;
+        r.lmxVariant = null;
+        cli.stop();
+      }
+      if (r.tunnel) {
+        try { r.tunnel.kill(); } catch {}
+        r.tunnel = null;
+      }
+      r.loadedModel = null;
+      if (needsRemoteStop && d.ssh) {
+        const killCmd = [
+          'for p in $(pgrep -f "lmx-engine serve" 2>/dev/null); do [ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill "$p" 2>/dev/null || true; done',
+          `for p in $(pgrep -f "llama-server.*--port[= ]${d.ssh.remotePort}" 2>/dev/null); do [ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill "$p" 2>/dev/null || true; done`,
+        ].join('\n');
+        jobs.push(runSshCommand(d.ssh, killCmd, 5000).catch(() => undefined));
+      }
+    }
+    if (jobs.length) await Promise.allSettled(jobs);
+  }
+
   dispose(): void {
     for (const t of this.tasks.values()) {
       if (t.status === 'running') t.abort.abort();
