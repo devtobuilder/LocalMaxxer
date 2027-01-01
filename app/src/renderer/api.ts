@@ -119,6 +119,9 @@ export interface LmxBridge {
   keepAwake(on: boolean): Promise<boolean>;
   verifyBot(chat: string, folder: string, command: string): Promise<{ ok: boolean; output: string } | null>;
   projectBrief(folder: string, plan?: string): Promise<{ file: string; text: string; truncated?: boolean }[]>;
+  projectWorkspaceBrief(folder: string, plan?: string): Promise<{ folder: string; entries: { name: string; kind: 'file' | 'dir'; bytes?: number }[]; notes: { file: string; text: string; truncated?: boolean }[]; existingProgress?: string } | null>;
+  projectLoadState(folder: string, chatId: string): Promise<{ state: unknown | null; progressPath: string } | null>;
+  projectSaveState(folder: string, chatId: string, state: unknown, progressMarkdown: string): Promise<{ ok: boolean; statePath?: string; progressPath?: string; error?: string }>;
   stopVerification(chat: string): Promise<void>;
   restoreDelegateTasks(chat: string, tasks: unknown[]): Promise<void>;
   settleDelegateTasks(chat: string): Promise<DelegateTaskView[]>;
@@ -220,6 +223,7 @@ export interface DeviceRecord {
   selectedModel: string;
   ctxSize: number;
   turbo?: boolean;
+  resumeOnStart?: boolean;
   ssh?: SshDeviceConfig;
   http?: HttpDeviceConfig;
 }

@@ -64,13 +64,13 @@ export function explicitPlanCriteria(goal: string, notes: { file: string; text: 
     }
   }
   if (item) items.push(item);
-  if ((plan.truncated && !sectionEnded) || items.length > 8 || items.some((text) => text.length > 400)) return [];
+  if ((plan.truncated && !sectionEnded) || items.length > 32 || items.some((text) => text.length > 400)) return [];
   return items.map((requirement, index) => ({ id: `C${index + 1}`, requirement, evidence: 'workspace' }));
 }
 
 export function parseCriteria(text: string): Criterion[] {
   const items = resultObject(text)?.items;
-  if (!Array.isArray(items) || !items.length || items.length > 8) return [];
+  if (!Array.isArray(items) || !items.length || items.length > 32) return [];
   if (items.some((item) => typeof item?.requirement !== 'string' || !item.requirement.trim() || item.requirement.length > 400
     || (item.evidence !== 'workspace' && item.evidence !== 'answer'))) return [];
   return items.map((item, index) => ({ id: `C${index + 1}`, requirement: item.requirement.trim(), evidence: item.evidence }));

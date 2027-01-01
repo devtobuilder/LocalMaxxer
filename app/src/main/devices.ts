@@ -43,6 +43,7 @@ export interface DeviceRecord {
   selectedModel: string;
   ctxSize: number;
   turbo?: boolean;
+  resumeOnStart?: boolean;
   ssh?: SshDeviceConfig;
   http?: HttpDeviceConfig;
 }
@@ -869,6 +870,9 @@ export class DeviceManager extends EventEmitter {
   private retainedScopes = new Set<string>();
   private nextTask = 1;
   private autoProbed = false;
+  private deviceLoads = new Map<string, ReturnType<DeviceManager['loadDeviceNow']>>();
+  private poweringDown = new Set<string>();
+  private stopping = false;
 
   constructor(userDataDir: string, opts: DeviceManagerOptions = {}) {
     super();
@@ -989,7 +993,7 @@ export class DeviceManager extends EventEmitter {
     if (triggerAutoProbe && this.enabled && !this.autoProbed && this.devices.length > 0) {
       this.autoProbed = true;
       for (const d of this.devices) {
-        void this.probeDevice(d.id);
+        if (!this.deviceLoads.has(d.id) && !this.ensureRuntime(d.id).hardware.lastChecked) void this.probeDevice(d.id);
       }
     }
     const allTasks = Array.from(this.tasks.values()).slice(-24).map((t) => this.taskView(t));
@@ -1022,13 +1026,20 @@ export class DeviceManager extends EventEmitter {
     return this.enabled;
   }
 
+  async restorePoweredDevices(): Promise<void> {
+    if (!this.enabled || this.stopping) return;
+    await Promise.all(this.devices.filter((device) => device.resumeOnStart === true).map((device) => this.ensureLoaded(device)));
+  }
+
   setEnabled(on: boolean): DevicesSnapshot {
+    const enabling = on && !this.enabled;
     this.enabled = Boolean(on);
     this.saveToDisk();
+    if (enabling) void this.restorePoweredDevices();
     if (this.enabled) {
       for (const d of this.devices) {
         const r = this.ensureRuntime(d.id);
-        if (!r.hardware.lastChecked) void this.probeDevice(d.id);
+        if (!r.hardware.lastChecked && !this.deviceLoads.has(d.id)) void this.probeDevice(d.id);
       }
     }
     this.notify();
@@ -1094,7 +1105,10 @@ export class DeviceManager extends EventEmitter {
       return { ok: false, error: 'HTTP base URL is required (e.g. http://192.168.1.50:8080/v1).', snapshot: this.snapshot() };
     }
     const idx = this.devices.findIndex((d) => d.id === id);
-    if (idx >= 0) this.devices[idx] = rec;
+    if (idx >= 0) {
+      rec.resumeOnStart = this.devices[idx].resumeOnStart;
+      Object.assign(this.devices[idx], rec);
+    }
     else this.devices.push(rec);
     this.ensureRuntime(id);
     this.saveToDisk();
@@ -1427,7 +1441,7 @@ export class DeviceManager extends EventEmitter {
     if (gpuName && !d.gpu) { d.gpu = gpuName; dirty = true; }
     if (vramTotalGb && !d.vramGb) { d.vramGb = Math.round(vramTotalGb); dirty = true; }
     if (ramTotalGb && !d.ramGb) { d.ramGb = Math.round(ramTotalGb); dirty = true; }
-    if (models.length > 0 && (!d.selectedModel || !models.some((m) => m.id === d.selectedModel || m.path === d.selectedModel))) {
+    if (models.length > 0 && (!d.selectedModel || (d.resumeOnStart !== true && !models.some((m) => m.id === d.selectedModel || m.path === d.selectedModel)))) {
       const fuzzy = d.selectedModel
         ? models.find((m) => m.id.toLowerCase().includes(d.selectedModel.toLowerCase().split('-')[0]))
         : undefined;
@@ -1436,7 +1450,7 @@ export class DeviceManager extends EventEmitter {
     }
     if (dirty) this.saveToDisk();
 
-    if (r.status !== 'downloading') {
+    if (r.status !== 'downloading' && !this.deviceLoads.has(id) && !this.poweringDown.has(id)) {
       if (ssh.backend === 'lmx') {
         if (r.lmx?.alive && r.loadedModel) {
           r.status = 'loaded';
@@ -1444,7 +1458,7 @@ export class DeviceManager extends EventEmitter {
           r.loadedModel = null;
           r.status = 'idle';
         }
-      } else if (runningModel) {
+      } else if (runningModel && d.resumeOnStart !== false) {
         r.loadedModel = runningModel;
         if (r.tunnel && !r.tunnel.killed) {
           r.status = 'loaded';
@@ -2276,11 +2290,34 @@ export class DeviceManager extends EventEmitter {
   async loadDevice(id: string, modelOverride?: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot }> {
     const d = this.devices.find((x) => x.id === id);
     if (!d) return { ok: false, error: 'Device not found.', snapshot: this.snapshot() };
-    const r = this.ensureRuntime(id);
-    if (modelOverride && modelOverride.trim()) {
-      d.selectedModel = modelOverride.trim();
+    if (this.stopping || this.poweringDown.has(id)) return { ok: false, error: 'The device is turning off.', snapshot: this.snapshot() };
+    const selectedModel = modelOverride?.trim() || d.selectedModel;
+    if (d.resumeOnStart !== true || d.selectedModel !== selectedModel) {
+      d.resumeOnStart = true;
+      d.selectedModel = selectedModel;
       this.saveToDisk();
     }
+    return this.ensureLoaded(d);
+  }
+
+  private ensureLoaded(d: DeviceRecord): ReturnType<DeviceManager['loadDeviceNow']> {
+    const existing = this.deviceLoads.get(d.id);
+    if (existing) return existing;
+    const r = this.ensureRuntime(d.id);
+    if (r.status === 'loaded' || r.status === 'busy') return Promise.resolve({ ok: true, snapshot: this.snapshot() });
+    if (this.stopping || this.poweringDown.has(d.id) || r.dlCtrl) return Promise.resolve({ ok: false, error: 'The device is busy.', snapshot: this.snapshot() });
+    const loading = Promise.resolve().then(() => this.loadDeviceNow(d, r)).catch((error: unknown) => {
+      r.status = 'error';
+      r.error = error instanceof Error ? error.message : String(error);
+      this.notify();
+      return { ok: false, error: r.error, snapshot: this.snapshot() };
+    }).finally(() => this.deviceLoads.delete(d.id));
+    this.deviceLoads.set(d.id, loading);
+    return loading;
+  }
+
+  private async loadDeviceNow(d: DeviceRecord, r: RuntimeEntry): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot }> {
+    const id = d.id;
     r.error = null;
     r.status = 'loading';
     this.notify();
@@ -2319,6 +2356,7 @@ export class DeviceManager extends EventEmitter {
     if (r.availableModels.length === 0) {
       await this.probeDevice(id);
     }
+    if (this.stopping || this.poweringDown.has(id)) return { ok: false, error: 'The device is turning off.', snapshot: this.snapshot() };
     const chosen = d.selectedModel.trim();
     if (!chosen) {
       r.status = 'error';
@@ -2512,6 +2550,19 @@ export class DeviceManager extends EventEmitter {
   async unloadDevice(id: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot }> {
     const d = this.devices.find((x) => x.id === id);
     if (!d) return { ok: false, error: 'Device not found.', snapshot: this.snapshot() };
+    d.resumeOnStart = false;
+    this.saveToDisk();
+    this.poweringDown.add(id);
+    try {
+      await this.deviceLoads.get(id);
+      return await this.unloadDeviceNow(d);
+    } finally {
+      this.poweringDown.delete(id);
+    }
+  }
+
+  private async unloadDeviceNow(d: DeviceRecord): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot }> {
+    const id = d.id;
     const r = this.ensureRuntime(id);
     for (const t of this.tasks.values()) {
       if (t.deviceId === id && t.status === 'running') t.abort.abort();
@@ -2637,8 +2688,8 @@ export class DeviceManager extends EventEmitter {
     this.notify();
     if (this.enabled) await Promise.all([...needed].map(async (id) => {
       const device = this.devices.find((d) => d.id === id);
-      if (!device || !device.selectedModel || ['loaded', 'busy', 'loading', 'downloading'].includes(this.ensureRuntime(id).status)) return;
-      await this.loadDevice(id);
+      if (!device || device.resumeOnStart === false || !device.selectedModel) return;
+      await this.ensureLoaded(device);
     }));
   }
 
@@ -2917,6 +2968,7 @@ export class DeviceManager extends EventEmitter {
   }
 
   async shutdownAll(): Promise<void> {
+    this.stopping = true;
     for (const t of this.tasks.values()) {
       if (t.status === 'running') t.abort.abort();
     }
@@ -2960,6 +3012,7 @@ export class DeviceManager extends EventEmitter {
   }
 
   dispose(): void {
+    this.stopping = true;
     for (const t of this.tasks.values()) {
       if (t.status === 'running') t.abort.abort();
     }

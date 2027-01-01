@@ -23,6 +23,7 @@ import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
 import { VideoMaker, VideoToolResult } from './video';
 import { readProjectBrief, runVerification } from './verification';
+import { inspectWorkspaceBrief, loadProjectState, saveProjectState } from './projectState';
 
 runPendingWipe();
 
@@ -1446,6 +1447,18 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof folder !== 'string') return [];
       return readProjectBrief(folder, typeof plan === 'string' ? plan : undefined);
     });
+    ipcMain.handle('lmx:projectWorkspaceBrief', (e, folder: unknown, plan: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof folder !== 'string') return null;
+      return inspectWorkspaceBrief(folder, typeof plan === 'string' ? plan : undefined);
+    });
+    ipcMain.handle('lmx:projectLoadState', (e, folder: unknown, chatId: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof folder !== 'string' || typeof chatId !== 'string') return null;
+      return loadProjectState(folder, chatId);
+    });
+    ipcMain.handle('lmx:projectSaveState', (e, folder: unknown, chatId: unknown, state: unknown, progressMarkdown: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof folder !== 'string' || typeof chatId !== 'string' || typeof progressMarkdown !== 'string') return { ok: false, error: 'Invalid arguments.' };
+      return saveProjectState(folder, chatId, state, progressMarkdown);
+    });
     ipcMain.handle('lmx:verifyBot', (e, chat: unknown, folder: unknown, command: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof chat !== 'string' || verifiers.has(chat) || typeof folder !== 'string' || !path.isAbsolute(folder) || typeof command !== 'string' || !command.trim() || command.length > 2000) return null;
       const cancel = new AbortController();
@@ -1498,6 +1511,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     startEngine();
     createWindow();
+    void devices().restorePoweredDevices();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
         if (it.drafter || it.status !== 'done') continue;
