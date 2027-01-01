@@ -2515,7 +2515,7 @@ export class DeviceManager extends EventEmitter {
       return `- ${d.id} ("${d.name}"${gpu ? `, ${gpu}` : ''}, model: ${r.loadedModel ?? d.selectedModel}, role: ${d.role}${caps})`;
     });
     lines.push(
-      'Delegation rule: For small, quick, or single-step questions, answer directly on this PC without delegating. For multi-step, coding, debugging, review, research, analysis, or ongoing project work (including "continue" prompts), proactively split independent subtasks across all loaded remote devices in parallel using delegate(action="start", ...) without waiting to be asked—include self-contained context/code snippets in each prompt (remote agents cannot read your local files or chat history), keep working locally in parallel, then collect with delegate(action="wait", task="all").',
+      'Delegation rules: (1) For small, quick, or single-step questions, answer directly on this PC without delegating. (2) For multi-step coding, debugging, reverse engineering, review, research, or ongoing project work, proactively dispatch parallel subtasks to all loaded remote devices via delegate(action="start", ...) early—BEFORE rewriting files or finalizing conclusions—and collect them with delegate(action="wait", task="all"). (3) Remote agents have NO shell, NO tools, and NO access to your local files or chat history; NEVER ask them to run commands or read files from disk. Instead, gather small dumps/code locally first and paste the exact data/code into each delegated prompt so they can analyze, review, or draft code/scripts that you execute locally.',
     );
     return lines.join('\n');
   }
@@ -2568,7 +2568,7 @@ export class DeviceManager extends EventEmitter {
     const messages: Array<{ role: string; content: string }> = [
       {
         role: 'system',
-        content: system?.trim() || `You are ${d.name} (${d.role}), a specialist remote agent assisting LocalMaxxer. Answer concisely, accurately, and directly.`,
+        content: system?.trim() || `You are ${d.name} (${d.role}), a specialist remote agent assisting LocalMaxxer. You have NO shell, NO tools, and NO access to local files. Work strictly from the data, hex dumps, logs, or code provided in the prompt—NEVER claim to have run commands, read files from disk, or observed tool output. If data is missing, say so clearly or provide a script/patch for the main agent to run. Answer concisely, accurately, and directly.`,
       },
       { role: 'user', content: prompt },
     ];
