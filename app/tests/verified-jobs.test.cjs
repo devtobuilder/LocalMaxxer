@@ -61,3 +61,33 @@ test('saved delegate results can be collected after restart in their own chat', 
     rmdirSync(profile);
   }
 });
+
+test('inferred criteria require matching observed evidence before a job can pass', async () => {
+  const code = readFileSync(path.join(__dirname, '../ui/js/verified.js'), 'utf8');
+  const { parseCriteria, reviewCriteria } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  const criteria = parseCriteria(JSON.stringify({ items: [
+    { requirement: 'Cross-check the decoded branches against the source bytes.', evidence: 'workspace' },
+    { requirement: 'Explain the remaining uncertainty in the report.', evidence: 'answer' },
+  ] }));
+  assert.deepEqual(criteria.map(({ id }) => id), ['C1', 'C2']);
+  assert.deepEqual(parseCriteria('{"items":[{"requirement":"Do the project","evidence":"anything"}]}'), []);
+  const evidence = [
+    { id: 'E1', kind: 'workspace', ok: false, output: 'Byte comparison failed' },
+    { id: 'E2', kind: 'workspace', ok: true, output: 'Compared 295 signed branch displacements successfully' },
+    { id: 'ANSWER', kind: 'answer', ok: true, output: 'Runtime jump-table order still needs a capture.' },
+  ];
+  const result = (first, second = ['ANSWER']) => reviewCriteria(criteria, evidence, JSON.stringify({
+    results: [
+      { id: 'C1', met: true, evidence: first, reason: 'Matched the complete range' },
+      { id: 'C2', met: true, evidence: second, reason: 'The uncertainty is stated' },
+    ],
+  }));
+  for (const unsupported of [['ANSWER'], ['E1'], ['invented-id'], []]) {
+    assert.equal(result(unsupported).ok, false);
+    assert.equal(result(unsupported).met, 1);
+  }
+  assert.equal(result(['E2'], ['E2']).ok, false);
+  assert.deepEqual(result(['E2']).citations, ['E2', 'ANSWER']);
+  assert.equal(result(['E2']).ok, true);
+  assert.equal(reviewCriteria(criteria, evidence, '{"results":[{"id":"C1","met":true,"evidence":["E2"],"reason":"Passed"}]}').ok, false);
+});

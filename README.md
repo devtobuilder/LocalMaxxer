@@ -132,7 +132,9 @@ An RTX 3090 moves 936 GB per second. These two cheap cards only move a little ov
 
 Put a few of them in a **cycle** and they work as a team: every bot hands its results and files to the next one, so nothing gets lost on the way.
 
-For an unattended coding job, set a single Bot’s folder and **Completion check**, for example `npm test`. Choose a command whose exit status checks the job’s acceptance criteria and that is safe to run again. LocalMaxxer runs it locally and can send failed verification back to the Bot for up to three repair attempts. The run stays open while delegated work is outstanding or a failed delegation has no successful replacement. When a run fills its context, it continues from a summary in a fresh chat with the same job checkpoint and worker results. If LocalMaxxer is restarted, an interrupted run can pick up after the app reopens and the chat store is available.
+For a long project, give a single Bot the project folder, describe the goal, and enable **Verify the job from its description** under **Unattended work**. LocalMaxxer derives a checklist from the request and project notes, then reviews the checklist against tool results and the final answer. A check might involve inspecting a generated file, comparing output with source data, or running the project's own tests. Add a project-specific verification command only if you want a separate pass/fail check.
+
+If verification finds unfinished work, the Bot keeps working and stops after three repair attempts without new verified progress. The run stays open while delegated work is outstanding or a failed delegation has no successful replacement. When the context fills, it continues from a summary in a fresh chat with the same job checkpoint and worker results. An interrupted run can also resume after the app reopens and the chat store is available.
 
 <table>
 <tr><th width="200" align="left">What bots can do</th><th width="690" align="left">How it works</th></tr>

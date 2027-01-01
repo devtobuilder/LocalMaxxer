@@ -118,6 +118,7 @@ export interface LmxBridge {
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
   verifyBot(chat: string, folder: string, command: string): Promise<{ ok: boolean; output: string } | null>;
+  projectBrief(folder: string): Promise<{ file: string; text: string }[]>;
   stopVerification(chat: string): Promise<void>;
   restoreDelegateTasks(chat: string, tasks: unknown[]): Promise<void>;
   settleDelegateTasks(chat: string): Promise<DelegateTaskView[]>;
@@ -504,7 +505,7 @@ export function request<T = any>(
   onProgress?: (m: any) => void,
   timeoutMs = 120_000,
 ): Promise<T> {
-  const id = newId();
+  const id = typeof msg.id === 'string' ? msg.id : newId();
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       off();
@@ -530,6 +531,10 @@ export function request<T = any>(
         off();
         reject(new Error('The engine is not running.'));
       }
+    }, (error) => {
+      clearTimeout(timer);
+      off();
+      reject(error);
     });
   });
 }

@@ -1442,6 +1442,27 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:stopVerification', (e, chat: unknown) => {
       if (fromOurUI(e.senderFrame?.url) && typeof chat === 'string') verifiers.get(chat)?.abort();
     });
+    ipcMain.handle('lmx:projectBrief', async (e, folder: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof folder !== 'string' || !path.isAbsolute(folder)) return [];
+      const names = ['plan.md', 'todo.md', 'analysis.md', 'readme.md'];
+      try {
+        const files = await fs.readdir(folder, { withFileTypes: true });
+        return (await Promise.all(names.map(async (name) => {
+          const entry = files.find((file) => file.isFile() && file.name.toLowerCase() === name);
+          if (!entry) return null;
+          try {
+            const file = await fs.open(path.join(folder, entry.name));
+            try {
+              const bytes = Buffer.alloc(1500);
+              const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+              return { file: entry.name, text: bytes.subarray(0, bytesRead).toString('utf8') };
+            } finally {
+              await file.close();
+            }
+          } catch { return null; }
+        }))).filter((entry) => entry !== null);
+      } catch { return []; }
+    });
     ipcMain.handle('lmx:verifyBot', (e, chat: unknown, folder: unknown, command: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof chat !== 'string' || verifiers.has(chat) || typeof folder !== 'string' || !path.isAbsolute(folder) || typeof command !== 'string' || !command.trim() || command.length > 2000) return null;
       const cancel = new AbortController();
