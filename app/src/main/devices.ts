@@ -152,6 +152,9 @@ interface DownloadController {
   abort: AbortController;
   proc: ChildProcess | null;
   req: http.ClientRequest | null;
+  cleanupDir?: string;
+  cleanupParent?: string;
+  turboDir?: string;
 }
 
 interface RuntimeEntry {
@@ -1086,14 +1089,15 @@ export class DeviceManager extends EventEmitter {
     const modelsRaw = section('MODELS');
     let mmprojPath: string | undefined;
     let draftPath: string | undefined;
-    const rawModels: RemoteModelInfo[] = [];
+    const filesByDir = new Map<string, Map<string, { bytes: number; fullPath: string }>>();
     for (const line of modelsRaw.split(/\r?\n/)) {
       const tab = line.indexOf('\t');
       if (tab < 0) continue;
       const bytes = Number(line.slice(0, tab).trim());
       const fullPath = line.slice(tab + 1).trim();
-      if (!fullPath) continue;
+      if (!fullPath || !Number.isFinite(bytes)) continue;
       const base = path.posix.basename(fullPath);
+      const dir = path.posix.dirname(fullPath);
       if (/mmproj/i.test(base)) {
         mmprojPath = fullPath;
         continue;
@@ -1102,13 +1106,89 @@ export class DeviceManager extends EventEmitter {
         draftPath = fullPath;
         continue;
       }
-      if (/-0000[2-9]-of-|-000[1-9]\d-of-/i.test(base)) continue;
-      rawModels.push({
-        id: base,
-        path: fullPath,
-        sizeGb: Number.isFinite(bytes) ? Math.round((bytes / 1e9) * 10) / 10 : undefined,
-      });
+      let bucket = filesByDir.get(dir);
+      if (!bucket) {
+        bucket = new Map();
+        filesByDir.set(dir, bucket);
+      }
+      bucket.set(base, { bytes, fullPath });
     }
+
+    const catalogByPrimary = new Map<string, CatalogEntry[]>();
+    try {
+      for (const c of this.catalogFn()) {
+        const k = c.primaryFile.toLowerCase();
+        const list = catalogByPrimary.get(k) ?? [];
+        list.push(c);
+        catalogByPrimary.set(k, list);
+      }
+    } catch {}
+
+    const rawModels: RemoteModelInfo[] = [];
+    const corruptDirs = new Set<string>();
+    for (const [dir, bucket] of filesByDir) {
+      for (const [base, info] of bucket) {
+        const shardMatch = /^(.*)-(\d{5})-of-(\d{5})\.gguf$/i.exec(base);
+        if (shardMatch) {
+          const idx = Number(shardMatch[2]);
+          const totalShards = Number(shardMatch[3]);
+          if (idx !== 1) continue;
+          let allPresent = true;
+          let sumBytes = 0;
+          for (let s = 1; s <= totalShards; s += 1) {
+            const wantName = `${shardMatch[1]}-${String(s).padStart(5, '0')}-of-${shardMatch[3]}.gguf`;
+            const shard = bucket.get(wantName);
+            if (!shard || shard.bytes <= 0) {
+              allPresent = false;
+              break;
+            }
+            sumBytes += shard.bytes;
+          }
+          if (!allPresent) {
+            if (catalogByPrimary.has(base.toLowerCase())) corruptDirs.add(dir);
+            continue;
+          }
+          const catList = catalogByPrimary.get(base.toLowerCase());
+          if (catList?.length) {
+            const validCat = catList.some((c) => c.files.every((f) => bucket.get(f.name)?.bytes === f.bytes));
+            if (!validCat) {
+              corruptDirs.add(dir);
+              continue;
+            }
+          }
+          rawModels.push({
+            id: base,
+            path: info.fullPath,
+            sizeGb: Math.round((sumBytes / 1e9) * 10) / 10,
+          });
+          continue;
+        }
+
+        if (info.bytes <= 0) continue;
+        const catList = catalogByPrimary.get(base.toLowerCase());
+        if (catList?.length) {
+          const validCat = catList.some((c) => c.files.every((f) => bucket.get(f.name)?.bytes === f.bytes));
+          if (!validCat) {
+            corruptDirs.add(dir);
+            continue;
+          }
+        }
+        rawModels.push({
+          id: base,
+          path: info.fullPath,
+          sizeGb: Math.round((info.bytes / 1e9) * 10) / 10,
+        });
+      }
+    }
+
+    // Automatically remove incomplete/corrupted catalog variant folders when no download is active
+    if (corruptDirs.size > 0 && r.status !== 'downloading') {
+      const rmCmd = Array.from(corruptDirs)
+        .map((dir) => `rm -rf ${shPath(dir)}; rmdir ${shPath(path.posix.dirname(dir))} 2>/dev/null || true`)
+        .join('; ');
+      void runSshCommand(ssh, rmCmd, 10_000);
+    }
+
     const models = rawModels.map((m) => ({
       ...m,
       vision: Boolean(mmprojPath && /vision|vl|qwen3\.5|gemma4/i.test(m.id)),
@@ -1195,7 +1275,15 @@ export class DeviceManager extends EventEmitter {
       return { ok: false, error: 'Model variant not found in LocalMaxxer catalog.', snapshot: this.snapshot() };
     }
 
-    const ctrl: DownloadController = { abort: new AbortController(), proc: null, req: null };
+    const baseDir = (d.ssh.remoteModelDir || '$HOME/.local/share/ai-workbench/models').replace(/\/+$/, '');
+    const ctrl: DownloadController = {
+      abort: new AbortController(),
+      proc: null,
+      req: null,
+      cleanupDir: `${baseDir}/${entry.model}/${entry.dir}`,
+      cleanupParent: `${baseDir}/${entry.model}`,
+      turboDir: `${baseDir}/${entry.model}/turbo`,
+    };
     r.dlCtrl = ctrl;
     r.status = 'downloading';
     r.error = null;
@@ -1215,7 +1303,18 @@ export class DeviceManager extends EventEmitter {
     return { ok: true, snapshot: this.snapshot() };
   }
 
+  private async cleanupIncompleteDownload(d: DeviceRecord, ctrl: DownloadController): Promise<void> {
+    if (d.type !== 'ssh' || !d.ssh || !ctrl.cleanupDir) return;
+    const cmds = [
+      `rm -rf ${shPath(ctrl.cleanupDir)}`,
+      ctrl.turboDir ? `rm -f ${shPath(ctrl.turboDir)}/*.part ${shPath(ctrl.turboDir)}/*.err 2>/dev/null || true` : '',
+      ctrl.cleanupParent ? `rmdir ${shPath(ctrl.cleanupParent)} 2>/dev/null || true` : '',
+    ].filter(Boolean).join('; ');
+    await runSshCommand(d.ssh, cmds, 10_000).catch(() => undefined);
+  }
+
   cancelDownload(id: string): DevicesSnapshot {
+    const d = this.devices.find((x) => x.id === id);
     const r = this.rt.get(id);
     if (r?.dlCtrl) {
       const ctrl = r.dlCtrl;
@@ -1227,6 +1326,9 @@ export class DeviceManager extends EventEmitter {
       r.status = r.hardware.online ? 'idle' : 'offline';
       r.error = null;
       this.notify();
+      if (d) {
+        void this.cleanupIncompleteDownload(d, ctrl).then(() => this.probeDevice(d.id));
+      }
     }
     return this.snapshot();
   }
@@ -1363,13 +1465,13 @@ export class DeviceManager extends EventEmitter {
           });
         } else if (remoteCanHf) {
           updateProgress(baseDone + Math.min(info.partSize, f.bytes), 'hf', i + 1, f.name, true);
-          await this.downloadRemoteViaCurl(ssh, target, f.url, partPath, finalPath, ctrl, (remoteSize) => {
+          await this.downloadRemoteViaCurl(ssh, target, f.url, f.bytes, partPath, finalPath, ctrl, (remoteSize) => {
             updateProgress(baseDone + Math.min(remoteSize, f.bytes), 'hf', i + 1, f.name);
           });
         } else {
           const resumeFrom = info.partSize > 0 && info.partSize < f.bytes ? info.partSize : 0;
           updateProgress(baseDone + resumeFrom, 'relay', i + 1, f.name, true);
-          await this.relayHttpToSsh(ssh, target, f.url, partPath, finalPath, resumeFrom, ctrl, (fileBytes) => {
+          await this.relayHttpToSsh(ssh, target, f.url, f.bytes, partPath, finalPath, resumeFrom, ctrl, (fileBytes) => {
             updateProgress(baseDone + Math.min(fileBytes, f.bytes), 'relay', i + 1, f.name);
           });
         }
@@ -1397,6 +1499,7 @@ export class DeviceManager extends EventEmitter {
       r.status = r.hardware.online ? 'idle' : 'offline';
       r.error = `Download failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 280);
       this.notify();
+      void this.cleanupIncompleteDownload(d, ctrl).then(() => this.probeDevice(d.id));
     }
   }
 
@@ -1414,7 +1517,7 @@ export class DeviceManager extends EventEmitter {
     if (httpOk || ctrl.abort.signal.aborted) return;
 
     return new Promise((resolve, reject) => {
-      const cmd = `cat > ${shPath(partPath)} && mv -f ${shPath(partPath)} ${shPath(finalPath)}`;
+      const cmd = `PART=${shPath(partPath)}; FINAL=${shPath(finalPath)}; rm -f "$FINAL"; cat > "$PART" && [ "$(stat -c %s "$PART" 2>/dev/null || echo 0)" -eq ${totalBytes} ] && mv -f "$PART" "$FINAL" || { rm -f "$PART"; echo "Incomplete file size" >&2; exit 1; }`;
       const child = spawn(
         'ssh',
         [...sshBaseArgs(ssh), '-c', 'aes128-gcm@openssh.com', '-o', 'Compression=no', '-T', target, cmd],
@@ -1575,6 +1678,7 @@ export class DeviceManager extends EventEmitter {
           'RC=$?',
           'CPID=""',
           'if [ "$RC" -ne 0 ]; then exit "$RC"; fi',
+          `FSZ=$(stat -c %s "$PART" 2>/dev/null || echo 0); if [ "$FSZ" -ne ${totalBytes} ]; then rm -f "$PART"; echo "Incomplete file ($FSZ of ${totalBytes} bytes)" >&2; exit 1; fi`,
           'mv -f "$PART" "$FINAL"',
         ].join('; ');
 
@@ -1600,6 +1704,7 @@ export class DeviceManager extends EventEmitter {
     ssh: SshDeviceConfig,
     target: string,
     url: string,
+    expectedBytes: number,
     partPath: string,
     finalPath: string,
     ctrl: DownloadController,
@@ -1609,6 +1714,7 @@ export class DeviceManager extends EventEmitter {
       const script = [
         `PART=${shPath(partPath)}`,
         `FINAL=${shPath(finalPath)}`,
+        'rm -f "$FINAL"',
         'ERRF="$PART.err"',
         'CPID=""',
         'trap \'[ -n "$CPID" ] && kill "$CPID" 2>/dev/null || true\' EXIT INT TERM HUP PIPE',
@@ -1620,6 +1726,7 @@ export class DeviceManager extends EventEmitter {
         'CPID=""',
         'if [ "$RC" -ne 0 ]; then tail -n 5 "$ERRF" >&2 2>/dev/null; rm -f "$ERRF"; exit "$RC"; fi',
         'rm -f "$ERRF"',
+        `FSZ=$(stat -c %s "$PART" 2>/dev/null || echo 0); if [ "$FSZ" -ne ${expectedBytes} ]; then rm -f "$PART"; echo "Incomplete file ($FSZ of ${expectedBytes} bytes)" >&2; exit 1; fi`,
         'mv -f "$PART" "$FINAL"',
       ].join('; ');
 
@@ -1668,6 +1775,7 @@ export class DeviceManager extends EventEmitter {
     ssh: SshDeviceConfig,
     target: string,
     url: string,
+    expectedBytes: number,
     partPath: string,
     finalPath: string,
     resumeFrom: number,
@@ -1688,7 +1796,7 @@ export class DeviceManager extends EventEmitter {
     let fileBytes = append ? resumeFrom : 0;
 
     return new Promise((resolve, reject) => {
-      const cmd = `cat ${append ? '>>' : '>'} ${shPath(partPath)} && mv -f ${shPath(partPath)} ${shPath(finalPath)}`;
+      const cmd = `PART=${shPath(partPath)}; FINAL=${shPath(finalPath)}; rm -f "$FINAL"; cat ${append ? '>>' : '>'} "$PART" && [ "$(stat -c %s "$PART" 2>/dev/null || echo 0)" -eq ${expectedBytes} ] && mv -f "$PART" "$FINAL" || { rm -f "$PART"; echo "Incomplete file size" >&2; exit 1; }`;
       const child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, cmd], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
       ctrl.proc = child;
       let stderr = '';
