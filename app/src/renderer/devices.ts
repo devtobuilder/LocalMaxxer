@@ -577,7 +577,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
               : 'Click Scan to list models on this endpoint.'),
         select(
           modelChoices,
-          d.selectedModel,
+          d.download ? `dl:${d.download.key}` : d.selectedModel,
           (v) => {
             if (v.startsWith('dl:')) void onDownloadModel(v.slice(3));
             else void savePatch({ selectedModel: v });

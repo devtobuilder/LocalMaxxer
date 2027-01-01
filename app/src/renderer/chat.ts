@@ -4700,12 +4700,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       modelsView.querySelectorAll('.mem-live').forEach((el) => (el.textContent = `RAM ${gbOf(mem.ram_mb)} · VRAM ${gbOf(mem.vram_mb)}`));
       const gpuGb = primaryGpu(ctx.hw)?.vram_gb ?? null;
       modelsView.querySelectorAll<HTMLElement>('.mem-row').forEach((row) => {
-        const kind = row.querySelector<HTMLElement>('.mem-live-val')?.dataset.kind;
+        const val = row.querySelector<HTMLElement>('.mem-live-val');
+        if (!val) return;
+        const kind = val.dataset.kind;
         const mb = kind === 'RAM' ? mem.ram_mb : mem.vram_mb;
         const total = kind === 'RAM' ? ctx.hw.ram.total_gb : gpuGb;
-        const val = row.querySelector<HTMLElement>('.mem-live-val');
         const fill = row.querySelector<HTMLElement>('.mem-fill');
-        if (val) val.textContent = mb === null ? '—' : `${fmt(mb / 1024, 1)} GB`;
+        val.textContent = mb === null ? '—' : `${fmt(mb / 1024, 1)} GB`;
         if (fill && total && mb !== null) fill.style.setProperty('width', `${Math.min(100, (100 * mb) / 1024 / total).toFixed(1)}%`);
       });
       return;
