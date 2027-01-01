@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as https from 'node:https';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -1513,6 +1514,9 @@ export class DeviceManager extends EventEmitter {
     ctrl: DownloadController,
     onBytes: (sent: number) => void,
   ): Promise<void> {
+    const tcpOk = await this.streamLocalFileViaOutboundTcp(ssh, target, localPath, totalBytes, partPath, finalPath, ctrl, onBytes);
+    if (tcpOk || ctrl.abort.signal.aborted) return;
+
     const httpOk = await this.streamLocalFileViaLanHttp(ssh, target, localPath, totalBytes, partPath, finalPath, ctrl, onBytes);
     if (httpOk || ctrl.abort.signal.aborted) return;
 
@@ -1562,6 +1566,184 @@ export class DeviceManager extends EventEmitter {
         else finish(new Error((stderr || `LAN copy failed (ssh exit ${code})`).trim().slice(0, 240)));
       });
       rs.pipe(child.stdin);
+    });
+  }
+
+  private streamLocalFileViaOutboundTcp(
+    ssh: SshDeviceConfig,
+    target: string,
+    localPath: string,
+    totalBytes: number,
+    partPath: string,
+    finalPath: string,
+    ctrl: DownloadController,
+    onBytes: (sent: number) => void,
+  ): Promise<boolean> {
+    const at = target.lastIndexOf('@');
+    const remoteHost = at >= 0 ? target.slice(at + 1) : target;
+    if (!remoteHost) return Promise.resolve(false);
+
+    const token = crypto.randomBytes(24).toString('hex');
+    const pyCode = [
+      'import os, socket, sys',
+      'part = os.environ["LMX_PART"]',
+      'final = os.environ["LMX_FINAL"]',
+      'want = int(os.environ["LMX_SIZE"])',
+      'tok = os.environ["LMX_TOK"].encode("ascii")',
+      'try: os.unlink(final)',
+      'except FileNotFoundError: pass',
+      'resume = 0',
+      'if os.path.exists(part):',
+      '    sz = os.path.getsize(part)',
+      '    if sz == want:',
+      '        os.replace(part, final)',
+      '        print("DONE", flush=True)',
+      '        sys.exit(0)',
+      '    elif sz > want:',
+      '        os.unlink(part)',
+      '    else:',
+      '        resume = sz',
+      's = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)',
+      's.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)',
+      's.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)',
+      's.bind(("::", 0))',
+      's.listen(1)',
+      's.settimeout(8)',
+      'print(f"PORT:{s.getsockname()[1]}:{resume}", flush=True)',
+      'c, _ = s.accept()',
+      's.close()',
+      'c.settimeout(60)',
+      'hdr = b""',
+      'while len(hdr) < len(tok):',
+      '    b = c.recv(len(tok) - len(hdr))',
+      '    if not b: break',
+      '    hdr += b',
+      'if hdr != tok:',
+      '    c.close()',
+      '    sys.stderr.write("Token mismatch\\n")',
+      '    sys.exit(3)',
+      'mode = "ab" if resume > 0 else "wb"',
+      'with open(part, mode, buffering=1048576) as f:',
+      '    while True:',
+      '        b = c.recv(1048576)',
+      '        if not b: break',
+      '        f.write(b)',
+      'c.close()',
+      'got = os.path.getsize(part) if os.path.exists(part) else 0',
+      'if got != want:',
+      '    try: os.unlink(part)',
+      '    except OSError: pass',
+      '    sys.stderr.write(f"Incomplete file ({got} of {want} bytes)\\n")',
+      '    sys.exit(4)',
+      'os.replace(part, final)',
+      'print("DONE", flush=True)',
+    ].join('\n');
+    const pyB64 = Buffer.from(pyCode, 'utf8').toString('base64');
+
+    return new Promise((resolve, reject) => {
+      const cmd = [
+        'if ! command -v python3 >/dev/null 2>&1; then exit 42; fi',
+        `LMX_PART=${shPath(partPath)} LMX_FINAL=${shPath(finalPath)} LMX_SIZE=${totalBytes} LMX_TOK=${shQuote(token)} python3 -u -c "import base64; exec(base64.b64decode('${pyB64}'))"`,
+      ].join('; ');
+
+      const child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, cmd], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      ctrl.proc = child;
+      let connected = false;
+      let sock: net.Socket | null = null;
+      let rs: fs.ReadStream | null = null;
+      let settled = false;
+      let buf = '';
+      let stderr = '';
+
+      const cleanup = () => {
+        try { rs?.destroy(); } catch {}
+        try { sock?.destroy(); } catch {}
+        rs = null;
+        sock = null;
+        if (ctrl.proc === child) ctrl.proc = null;
+      };
+
+      const finish = (ok: boolean, err?: Error) => {
+        if (settled) return;
+        settled = true;
+        ctrl.abort.signal.removeEventListener('abort', onAbort);
+        cleanup();
+        if (err) reject(err);
+        else resolve(ok);
+      };
+
+      const onAbort = () => {
+        try { child.kill(); } catch {}
+        finish(false, new Error('Cancelled'));
+      };
+      ctrl.abort.signal.addEventListener('abort', onAbort, { once: true });
+
+      child.stdout.on('data', (d: Buffer) => {
+        buf += d.toString('utf8');
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.startsWith('PORT:') && !sock) {
+            const parts = line.split(':');
+            const port = Number(parts[1]);
+            const resume = Math.max(0, Number(parts[2]) || 0);
+            if (!Number.isFinite(port) || port <= 0) {
+              try { child.kill(); } catch {}
+              finish(false);
+              return;
+            }
+            const s = net.connect({ host: remoteHost, port, timeout: 5000 });
+            sock = s;
+            s.setNoDelay(true);
+            s.on('connect', () => {
+              s.setTimeout(0);
+              connected = true;
+              s.write(Buffer.from(token, 'ascii'));
+              let sent = resume;
+              onBytes(sent);
+              const stream = fs.createReadStream(localPath, { start: resume, highWaterMark: 1024 * 1024 });
+              rs = stream;
+              stream.on('data', (chunk: Buffer | string) => {
+                sent += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+                onBytes(sent);
+              });
+              stream.on('error', (err) => {
+                try { child.kill(); } catch {}
+                finish(false, err);
+              });
+              stream.pipe(s);
+            });
+            s.on('timeout', () => {
+              s.destroy();
+              if (!connected) {
+                try { child.kill(); } catch {}
+                finish(false);
+              }
+            });
+            s.on('error', (err) => {
+              if (!connected) {
+                try { child.kill(); } catch {}
+                finish(false);
+              } else if (!settled) {
+                try { child.kill(); } catch {}
+                finish(false, err);
+              }
+            });
+          }
+        }
+      });
+
+      child.stderr.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+      child.on('error', () => finish(false));
+      child.on('close', (code) => {
+        if (code === 0) {
+          finish(true);
+        } else if (!connected) {
+          finish(false);
+        } else {
+          finish(false, new Error((stderr || `LAN TCP transfer failed (exit ${code})`).trim().slice(0, 240)));
+        }
+      });
     });
   }
 
