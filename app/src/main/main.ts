@@ -1453,9 +1453,9 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
           try {
             const file = await fs.open(path.join(folder, entry.name));
             try {
-              const bytes = Buffer.alloc(1500);
+              const bytes = Buffer.alloc(1501);
               const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-              return { file: entry.name, text: bytes.subarray(0, bytesRead).toString('utf8') };
+              return { file: entry.name, text: bytes.subarray(0, Math.min(1500, bytesRead)).toString('utf8'), truncated: bytesRead > 1500 };
             } finally {
               await file.close();
             }

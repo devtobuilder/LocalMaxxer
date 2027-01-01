@@ -17,12 +17,49 @@ export interface Evidence {
 }
 
 function resultObject(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim();
+  const fences = [...trimmed.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  if (fences.length > 1) return null;
+  const candidate = fences[0]?.[1] ?? trimmed.slice(trimmed.indexOf('{'), trimmed.lastIndexOf('}') + 1);
   try {
-    const result = JSON.parse(text.trim().replace(/^```(?:json)?\s*|\s*```$/gi, ''));
+    const result = JSON.parse(candidate);
     return result && typeof result === 'object' && !Array.isArray(result) ? result : null;
   } catch {
     return null;
   }
+}
+
+export function explicitPlanCriteria(goal: string, notes: { file: string; text: string; truncated?: boolean }[]): Criterion[] {
+  if (!/\b(?:open|remaining|unfinished|pending)\s+(?:items|tasks|work)(?:\s+\w+){0,3}\s+(?:in|from)\s+`?plan\.md\b/i.test(goal)) return [];
+  const plan = notes.find((note) => note.file.toLowerCase() === 'plan.md');
+  if (!plan) return [];
+  const lines = plan.text.split(/\r?\n/);
+  const header = (line: string) => /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line.trim());
+  const start = lines.findIndex((line) => /^(?:open|remaining|unfinished|pending)(?:\s+(?:items|tasks|work))?$/i.test(header(line)?.[2] ?? ''));
+  if (start === -1) return [];
+  const depth = header(lines[start])![1].length;
+  const items: string[] = [];
+  let item = '';
+  let indent: number | undefined;
+  let sectionEnded = false;
+  for (const line of lines.slice(start + 1)) {
+    const next = header(line);
+    if (next && next[1].length <= depth) {
+      sectionEnded = true;
+      break;
+    }
+    const list = /^(\s*)(?:\d+[.)]|[-*+])\s+(.+)$/.exec(line);
+    if (list && (indent === undefined || list[1].length <= indent)) {
+      if (item) items.push(item);
+      indent = list[1].length;
+      item = /^\[[xX]\]\s/.test(list[2]) ? '' : list[2].replace(/^\[ \]\s+/, '').trim();
+    } else if (item && line.trim() && /^\s/.test(line)) {
+      item += ` ${line.trim()}`;
+    }
+  }
+  if (item) items.push(item);
+  if ((plan.truncated && !sectionEnded) || items.length > 8 || items.some((text) => text.length > 400)) return [];
+  return items.map((requirement, index) => ({ id: `C${index + 1}`, requirement, evidence: 'workspace' }));
 }
 
 export function parseCriteria(text: string): Criterion[] {

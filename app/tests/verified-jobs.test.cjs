@@ -64,12 +64,20 @@ test('saved delegate results can be collected after restart in their own chat', 
 
 test('inferred criteria require matching observed evidence before a job can pass', async () => {
   const code = readFileSync(path.join(__dirname, '../ui/js/verified.js'), 'utf8');
-  const { parseCriteria, reviewCriteria } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+  const { explicitPlanCriteria, parseCriteria, reviewCriteria } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
   const criteria = parseCriteria(JSON.stringify({ items: [
     { requirement: 'Cross-check the decoded branches against the source bytes.', evidence: 'workspace' },
     { requirement: 'Explain the remaining uncertainty in the report.', evidence: 'answer' },
   ] }));
   assert.deepEqual(criteria.map(({ id }) => id), ['C1', 'C2']);
+  assert.equal(parseCriteria('Here is the checklist.\n```json\n{"items":[{"requirement":"Compare both files","evidence":"workspace"}]}\n```').length, 1);
+  const notes = [{ file: 'Plan.md', text: '# Plan\n## Verified\n- Old result\n## Open\n1. Trace the table.\n   Verify the six entries.\n2. Resolve the names.\n- [x] Already checked\n  - Old detail\n## Later\n- Extra task' }];
+  const goal = 'Continue the project and work through the remaining items in plan.md.';
+  const planned = explicitPlanCriteria(goal, notes);
+  assert.deepEqual(planned.map(({ requirement }) => requirement), ['Trace the table. Verify the six entries.', 'Resolve the names.']);
+  assert.deepEqual(explicitPlanCriteria('Summarize plan.md in two sentences.', notes), []);
+  assert.equal(explicitPlanCriteria(goal, [{...notes[0], truncated:true}]).length, 2);
+  assert.deepEqual(explicitPlanCriteria(goal, [{file:'plan.md', text:'## Open\n1. An incomplete', truncated:true}]), []);
   assert.deepEqual(parseCriteria('{"items":[{"requirement":"Do the project","evidence":"anything"}]}'), []);
   const evidence = [
     { id: 'E1', kind: 'workspace', ok: false, output: 'Byte comparison failed' },
