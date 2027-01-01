@@ -44,7 +44,7 @@ export interface ToolHandlers {
   thumbUrl?(path: string): Promise<string | null>;
 }
 
-const KIND_ICON: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', other: 'agent' };
+const KIND_ICON: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', device: 'nodes', other: 'agent' };
 const kindIcon = (k: string): Element | null => (k === 'pc' ? pcMark(15) : k === 'skill' ? null : icon(KIND_ICON[k] ?? 'agent', 15));
 
 function videoCard(s: Step, on: ToolHandlers): HTMLElement | null {
@@ -72,6 +72,15 @@ export function summary(s: Step): string {
     const obj = a.query ?? a.url ?? (a.action === 'key' ? a.text : a.ref ?? a.index) ?? '';
     return `${verb[a.action ?? ''] ?? 'Browsing'}${obj ? ` ${obj}` : ''}`;
   }
+  if (s.name === 'delegate') {
+    const act = (a.action ?? '').toLowerCase();
+    if (act === 'start') return `Starting parallel task on ${a.device || 'remote device'}`;
+    if (act === 'wait' || act === 'collect') return `Collecting results from ${a.task || 'remote devices'}`;
+    if (act === 'ask' || act === 'run') return `Asking ${a.device || 'remote device'}`;
+    if (act === 'status') return `Checking remote device tasks`;
+    if (act === 'list') return `Checking loaded remote devices`;
+    return `Delegating to ${a.device || 'remote device'}`;
+  }
   const pick = a.path ?? a.command ?? a.query ?? a.text ?? a.name ?? a.url ?? a.pattern ?? a.task ?? a.task_id ?? a.question ?? '';
   const short = pick.split('\n')[0];
   return `${s.label ?? s.name ?? 'Tool'}${short ? ` · ${short.length > 90 ? short.slice(0, 90) + '…' : short}` : ''}`;
@@ -84,7 +93,7 @@ const rowStep = new WeakMap<HTMLElement, Step>();
 const rowShape = new WeakMap<HTMLElement, string>();
 const rowText = new WeakMap<HTMLElement, string>();
 
-const PREP_VERB: Record<string, string> = { write: 'Writing', edit: 'Editing', read: 'Reading', find: 'Searching', shell: 'Preparing a command', browser: 'Preparing a web step', video: 'Preparing the render', brief: 'Planning the film', ask: 'Writing a question' };
+const PREP_VERB: Record<string, string> = { write: 'Writing', edit: 'Editing', read: 'Reading', find: 'Searching', shell: 'Preparing a command', browser: 'Preparing a web step', video: 'Preparing the render', brief: 'Planning the film', ask: 'Writing a question', delegate: 'Delegating to a remote device' };
 
 function prepTitle(s: Step): string {
   const file = fileOf(liveArgs((s.live ?? '').slice(0, 2000)).path?.trim());

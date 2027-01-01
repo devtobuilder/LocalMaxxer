@@ -17,6 +17,7 @@ import type { Forecast, ModelInfo } from './finder';
 import { mediaList, openMedia } from './media';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
+import { DeviceManager, type DeviceRecord } from './devices';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
@@ -126,6 +127,8 @@ const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData
   engine: () => enginePath(),
   app: () => (app.isPackaged ? process.env.APPIMAGE ?? process.execPath : ''),
 });
+let devicesMgr: DeviceManager | null = null;
+const devices = (): DeviceManager => (devicesMgr ??= new DeviceManager(app.getPath('userData')));
 
 const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
   'qwen4-35b-a3b': { repos: ['unsloth/Qwen4-35B-A3B-GGUF', 'ggml-org/Qwen4-35B-A3B-GGUF'] },
@@ -387,6 +390,16 @@ function defaultWorkspace(): string {
   return dir;
 }
 
+async function runDelegateTool(m: { id: string; call: string; args?: Record<string, string> }): Promise<void> {
+  let r: { ok: boolean; title: string; text: string; model?: string };
+  try {
+    r = await devices().runDelegateTool(m.args ?? {});
+  } catch (e) {
+    r = { ok: false, title: 'Device delegation failed', text: e instanceof Error ? e.message : String(e) };
+  }
+  engine?.send({ type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, model: r.model, added: 0, removed: 0 });
+}
+
 async function runBrowserTool(m: { id: string; call: string; name: string; args?: Record<string, string>; workspace?: string; resolved?: string; focus?: string; room?: number }): Promise<void> {
   let r: DocResult;
   const a = m.args ?? {};
@@ -586,7 +599,7 @@ function startEngine(): void {
       if (hidden) return;
     }
     if (m && (m.type === 'done' || m.type === 'error') && typeof m.id === 'string') owners.delete(m.id);
-    if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : runBrowserTool(m));
+    if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : m.name === 'delegate' ? runDelegateTool(m) : runBrowserTool(m));
     if (m && m.type === 'video_frames' && typeof m.raw === 'string') {
       void finishClip(m as unknown as Parameters<typeof finishClip>[0]);
       return;
@@ -758,7 +771,11 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         } catch (err) {
           console.error('a picture could not be prepared', err);
         }
-        const g = msg as { id?: unknown; agent?: { pc?: unknown; quiet?: unknown; browser?: unknown } };
+        const g = msg as { id?: unknown; agent?: { pc?: unknown; quiet?: unknown; browser?: unknown; devices?: unknown } };
+        if (g.agent && g.agent.pc !== true) {
+          const devSummary = devices().agentPromptSummary();
+          if (devSummary) g.agent.devices = devSummary;
+        }
         if (typeof g.id === 'string') owners.set(g.id, typeof g.agent?.browser === 'string' && /^[\w-]{1,40}$/.test(g.agent.browser) ? g.agent.browser : '');
         if (g.agent?.pc === true && typeof g.id === 'string') {
           const quiet = g.agent.quiet === true;
@@ -1336,6 +1353,31 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     downloads.on('state', (s) => toUI({ type: 'download', ...s }));
+    devices().on('change', (s) => toUI({ type: 'devices_state', ...s }));
+
+    ipcMain.handle('lmx:devicesState', (e) => (fromOurUI(e.senderFrame?.url) ? devices().snapshot() : null));
+    ipcMain.handle('lmx:devicesEnabled', (e, on: unknown) => (fromOurUI(e.senderFrame?.url) ? devices().setEnabled(Boolean(on)) : null));
+    ipcMain.handle('lmx:devicesSave', (e, rec: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !rec || typeof rec !== 'object') return null;
+      return devices().saveDevice(rec as Partial<DeviceRecord> & { name: string; type: 'ssh' | 'http' });
+    });
+    ipcMain.handle('lmx:devicesRemove', async (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().removeDevice(id);
+    });
+    ipcMain.handle('lmx:devicesProbe', async (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().probeDevice(id);
+    });
+    ipcMain.handle('lmx:devicesLoad', async (e, id: unknown, model?: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().loadDevice(id, typeof model === 'string' ? model : undefined);
+    });
+    ipcMain.handle('lmx:devicesUnload', async (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().unloadDevice(id);
+    });
+    ipcMain.handle('lmx:devicesImportDistragent', (e) => (fromOurUI(e.senderFrame?.url) ? devices().importFromDistragent() : null));
 
     ipcMain.handle('lmx:setIcon', (e, dataUrl: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !win) return false;
@@ -1384,6 +1426,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });  });
 
   app.on('before-quit', () => {
+    devicesMgr?.dispose();
     closeBrowsers();
     engine?.stop();
   });

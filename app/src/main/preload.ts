@@ -81,5 +81,13 @@ contextBridge.exposeInMainWorld('lmx', {
   copyImage: (p: string): Promise<boolean> => ipcRenderer.invoke('lmx:copyImage', p),
   videoWorkspace: (id: string): Promise<string | null> => ipcRenderer.invoke('lmx:videoWorkspace', id),
   deleteVideo: (req: { files: string[]; folder?: string }): Promise<number> => ipcRenderer.invoke('lmx:deleteVideo', req),
+  devicesState: (): Promise<unknown> => ipcRenderer.invoke('lmx:devicesState'),
+  devicesEnabled: (on: boolean): Promise<unknown> => ipcRenderer.invoke('lmx:devicesEnabled', on),
+  devicesSave: (rec: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:devicesSave', rec),
+  devicesRemove: (id: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesRemove', id),
+  devicesProbe: (id: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesProbe', id),
+  devicesLoad: (id: string, model?: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesLoad', id, model),
+  devicesUnload: (id: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesUnload', id),
+  devicesImportDistragent: (): Promise<unknown> => ipcRenderer.invoke('lmx:devicesImportDistragent'),
   filePath: (f: File): string => { try { return webUtils.getPathForFile(f); } catch { return ''; } },
 });
