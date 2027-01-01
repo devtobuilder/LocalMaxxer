@@ -181,6 +181,7 @@ interface RuntimeEntry {
 
 const DEFAULT_LMX_BIN = '$HOME/.local/share/ai-workbench/lmx/lmx-engine';
 const MAX_LMX_FRAME = 16 * 1024 * 1024;
+const DELEGATE_THINK_LIMIT = 2500;
 
 class LmxRemoteClient extends EventEmitter {
   private child: ChildProcess | null = null;
@@ -333,7 +334,6 @@ class LmxRemoteClient extends EventEmitter {
       context: number;
       turbo: boolean;
       maxTokens: number;
-      thinkLimit?: number;
       messages: Array<{ role: string; content: string }>;
       onDelta?: (d: { think: boolean; text: string; count?: number; redo?: boolean }) => void;
       onProgress?: (read: number, total: number) => void;
@@ -364,14 +364,17 @@ class LmxRemoteClient extends EventEmitter {
         if (!m || typeof m !== 'object' || m.id !== id) return;
         const t = String(m.type ?? '');
         if (t === 'gen_start') {
+          timer.refresh();
           const total = Number(m.prompt_tokens) || 0;
           const read = Number(m.prefilled_tokens) || 0;
           if (total > 0) opts.onProgress?.(read, total);
         } else if (t === 'gen_progress') {
+          timer.refresh();
           const read = Number(m.read) || 0;
           const total = Number(m.total) || 0;
           if (total > 0) opts.onProgress?.(read, total);
         } else if (t === 'tokens') {
+          timer.refresh();
           const chunk = typeof m.text === 'string' ? m.text : '';
           const cnt = typeof m.count === 'number' && m.count > 0 ? m.count : (chunk ? 1 : 0);
           if (m.redo) {
@@ -385,8 +388,12 @@ class LmxRemoteClient extends EventEmitter {
             if (chunk || cnt) opts.onDelta?.({ think: false, text: chunk, count: cnt });
           }
         } else if (t === 'done') {
-          const stats = m.stats as { tok_s?: number } | undefined;
-          const out = text.trim() || thinking.trim() || '(empty response)';
+          const stats = m.stats as { tok_s?: number; context_full?: boolean } | undefined;
+          const out = text.trim();
+          if (m.cancelled) return finish(new Error('Remote generation was cancelled.'));
+          if (!out) return finish(new Error(stats?.context_full
+            ? 'The remote model ran out of context before writing an answer.'
+            : 'The remote model finished without a final answer.'));
           finish(null, { text: out, thinking: thinking.trim(), tokS: typeof stats?.tok_s === 'number' ? stats.tok_s : undefined });
         } else if (t === 'error') {
           finish(new Error(String(m.message ?? 'Remote lmx-engine generation failed')));
@@ -395,7 +402,7 @@ class LmxRemoteClient extends EventEmitter {
       const onClose = () => finish(new Error(this.recentLog || 'Remote lmx-engine disconnected during generation'));
       const timer = setTimeout(() => {
         this.send({ type: 'cancel', id });
-        finish(new Error('Remote lmx-engine generation timed out'));
+        finish(new Error('Remote lmx-engine stopped sending progress or tokens.'));
       }, timeoutMs);
 
       if (signal) {
@@ -413,7 +420,7 @@ class LmxRemoteClient extends EventEmitter {
         turbo: opts.turbo,
         effort: 'low',
         max_tokens: opts.maxTokens,
-        think_limit: opts.thinkLimit ?? Math.min(2500, Math.max(1024, Math.floor(opts.maxTokens * 0.35))),
+        think_limit: Math.min(DELEGATE_THINK_LIMIT, Math.floor(opts.maxTokens * 0.35)),
         messages: opts.messages,
       };
       if (opts.variant) payload.variant = opts.variant;
@@ -438,6 +445,7 @@ class LmxRemoteClient extends EventEmitter {
 }
 
 interface DelegateTaskInternal extends DelegateTaskView {
+  turnId: string;
   promise: Promise<void>;
   abort: AbortController;
 }
@@ -724,7 +732,8 @@ function httpStreamChat(
       settled = true;
       opts.signal?.removeEventListener('abort', onAbort);
       if (err) reject(err);
-      else resolve({ text: text.trim() || thinking.trim() || '(empty response)', thinking: thinking.trim(), tokS });
+      else if (!text.trim()) reject(new Error('The remote model finished without a final answer.'));
+      else resolve({ text: text.trim(), thinking: thinking.trim(), tokS });
     };
 
     const req = mod.request(parsed, { method: 'POST', headers, timeout: opts.timeoutMs ?? 240_000 }, (res) => {
@@ -2332,7 +2341,9 @@ export class DeviceManager extends EventEmitter {
       `MODEL_PATH=${shPath(remoteModelPath)}`,
       'if [ ! -f "$MODEL_PATH" ]; then echo "MODEL_NOT_FOUND:$MODEL_PATH" >&2; exit 2; fi',
       `BIN_PATH=${shPath(binDir)}`,
-      `nohup env ${ldPrefix}"$BIN_PATH" -m "$MODEL_PATH"${mmprojFlag}${draftFlag} --host 127.0.0.1 --port ${ssh.remotePort} --ctx-size ${d.ctxSize} -ngl 99 --flash-attn on --jinja --alias ${shQuote(d.id)} > ${shQuote(logPath)} 2>&1 < /dev/null &`,
+      'set --',
+      `if env ${ldPrefix}"$BIN_PATH" --help 2>&1 | grep -- '--reasoning-budget ' >/dev/null; then set -- --reasoning-budget ${DELEGATE_THINK_LIMIT}; fi`,
+      `nohup env ${ldPrefix}"$BIN_PATH" -m "$MODEL_PATH"${mmprojFlag}${draftFlag} "$@" --host 127.0.0.1 --port ${ssh.remotePort} --ctx-size ${d.ctxSize} -ngl 99 --flash-attn on --jinja --alias ${shQuote(d.id)} > ${shQuote(logPath)} 2>&1 < /dev/null &`,
       'sleep 0.5',
     ].join('\n');
 
@@ -2542,6 +2553,7 @@ export class DeviceManager extends EventEmitter {
     lines.push(
       'Delegation rules: (1) For small, quick, or single-step questions, answer directly on this PC without delegating. (2) For multi-step coding, debugging, reverse engineering, review, research, or ongoing project work, proactively dispatch parallel subtasks to all loaded remote devices via delegate(action="start", ...) early—BEFORE rewriting files or finalizing conclusions—and collect them with delegate(action="wait", task="all"). (3) Remote agents have NO shell, NO tools, and NO access to your local files or chat history; NEVER ask them to run commands or read files from disk. Instead, gather small dumps/code locally first and paste the exact data/code into each delegated prompt so they can analyze, review, or draft code/scripts that you execute locally.',
     );
+    lines.push('Collect the results before reporting completion. A failed task still needs an independent check. Treat remote conclusions as suggestions until you verify them against the source or a focused test.');
     return lines.join('\n');
   }
 
@@ -2584,7 +2596,19 @@ export class DeviceManager extends EventEmitter {
     return this.snapshot();
   }
 
-  private startBackgroundTask(d: DeviceRecord, prompt: string, system?: string, maxTokens?: number): DelegateTaskInternal {
+  private async waitForTasks(tasks: DelegateTaskInternal[], timeoutSec: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(tasks.map((task) => task.promise)),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutSec * 1000); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private startBackgroundTask(turnId: string, d: DeviceRecord, prompt: string, system?: string, maxTokens?: number): DelegateTaskInternal {
     const r = this.ensureRuntime(d.id);
     const ep = this.endpointFor(d)!;
     const model = r.loadedModel || d.selectedModel || d.id;
@@ -2601,7 +2625,9 @@ export class DeviceManager extends EventEmitter {
       { role: 'user', content: prompt },
     ];
 
-    const maxTok = maxTokens && maxTokens > 0 ? Math.min(maxTokens, 16384) : 8192;
+    const maxTok = maxTokens && Number.isFinite(maxTokens) && maxTokens > 0
+      ? Math.max(1, Math.min(Math.floor(maxTokens), 16384))
+      : 8192;
     const useLmx = d.type === 'ssh' && d.ssh?.backend === 'lmx' && r.lmx?.alive && r.lmxModel;
 
     const body = JSON.stringify({
@@ -2614,6 +2640,7 @@ export class DeviceManager extends EventEmitter {
 
     const task: DelegateTaskInternal = {
       id,
+      turnId,
       deviceId: d.id,
       deviceName: d.name,
       model,
@@ -2656,7 +2683,6 @@ export class DeviceManager extends EventEmitter {
               context: d.ctxSize,
               turbo: d.turbo !== false,
               maxTokens: maxTok,
-              thinkLimit: Math.min(2500, Math.max(1024, Math.floor(maxTok * 0.35))),
               messages,
               onProgress: (read, total) => {
                 task.prefillRead = read;
@@ -2690,7 +2716,7 @@ export class DeviceManager extends EventEmitter {
             onDelta: (delta) => {
               if (delta.think) task.thinking += delta.text;
               else task.output += delta.text;
-              pushDelta(delta.text ? 1 : 0);
+              pushDelta();
             },
           });
           task.output = out.text;
@@ -2722,7 +2748,7 @@ export class DeviceManager extends EventEmitter {
     return task;
   }
 
-  async runDelegateTool(args: Record<string, string>): Promise<ToolResult> {
+  async runDelegateTool(args: Record<string, string>, turnId: string): Promise<ToolResult> {
     if (!this.enabled) {
       return { ok: false, title: 'Multi-Device mode is off', text: 'Multi-Device mode is disabled in Settings → Devices.' };
     }
@@ -2768,7 +2794,7 @@ export class DeviceManager extends EventEmitter {
         };
       }
       const maxTok = Number(args.max_tokens) || undefined;
-      const task = this.startBackgroundTask(d, prompt, args.system, maxTok);
+      const task = this.startBackgroundTask(turnId, d, prompt, args.system, maxTok);
       return {
         ok: true,
         title: `Started ${task.id} on ${d.name}`,
@@ -2779,17 +2805,14 @@ export class DeviceManager extends EventEmitter {
     if (action === 'wait' || action === 'collect') {
       const want = String(args.task ?? 'all').trim();
       const ids = want === 'all' || !want
-        ? Array.from(this.tasks.values()).filter((t) => t.status === 'running').map((t) => t.id)
+        ? Array.from(this.tasks.values()).filter((t) => t.turnId === turnId).map((t) => t.id)
         : want.split(',').map((s) => s.trim()).filter(Boolean);
       const targets = ids.map((k) => this.tasks.get(k)).filter((t): t is DelegateTaskInternal => Boolean(t));
       if (!targets.length) {
         return { ok: false, title: 'No matching tasks', text: `No tasks found for "${want}".` };
       }
       const timeoutSec = Math.max(5, Math.min(280, Number(args.timeout) || 180));
-      await Promise.race([
-        Promise.all(targets.map((t) => t.promise)),
-        new Promise<void>((res) => setTimeout(res, timeoutSec * 1000)),
-      ]);
+      await this.waitForTasks(targets, timeoutSec);
       const sections = targets.map((t) => {
         const secs = (((t.finishedAt ?? Date.now()) - t.startedAt) / 1000).toFixed(1);
         if (t.status === 'done') return `=== ${t.id} · ${t.deviceName} (${t.model}, ${secs}s) ===\n${t.output}`;
@@ -2817,9 +2840,9 @@ export class DeviceManager extends EventEmitter {
         };
       }
       const maxTok = Number(args.max_tokens) || undefined;
-      const task = this.startBackgroundTask(d, prompt, args.system, maxTok);
+      const task = this.startBackgroundTask(turnId, d, prompt, args.system, maxTok);
       const timeoutSec = Math.max(5, Math.min(280, Number(args.timeout) || 180));
-      await Promise.race([task.promise, new Promise<void>((res) => setTimeout(res, timeoutSec * 1000))]);
+      await this.waitForTasks([task], timeoutSec);
       const secs = (((task.finishedAt ?? Date.now()) - task.startedAt) / 1000).toFixed(1);
       if (task.status === 'done') {
         return { ok: true, title: `${d.name} · ${task.id} (${secs}s)`, text: `[${d.name} · ${task.model} · ${secs}s]\n${task.output}` };

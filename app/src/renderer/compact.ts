@@ -1,11 +1,11 @@
 import type { EngineMsg } from './agent.js';
 
 export const COMPACT_ASK =
-  'Write a compact summary of our whole conversation so far, so we can keep going with less context. Keep it under 400 words and start with what is still open. Write plain notes in English, not a reply to me, with these parts: Goal (what I am trying to do and how I want it). Done (what is finished, with exact file names and paths, commands that were run and what came out). Open (what I asked for that is not done yet, and the exact next step; write “nothing” when everything I asked for is finished). Facts (decisions, names, numbers, errors and anything else that is still needed; copy short code exactly, for long code keep its structure and the parts still being changed). Leave out greetings and anything that no longer matters.';
+  'Write a compact summary of our whole conversation so far, so we can keep going with less context. Keep it under 400 words and start with what is still open. Write plain notes in English, not a reply to me, with these parts: Goal (what I am trying to do and how I want it). Done (verified outcomes, with exact file names and paths, checks that were run and what they showed). Open (unfinished work, failed checks and unverified claims, remote task IDs and their status, and the exact next step). Facts (decisions, names, numbers, errors and anything else that is still needed; copy short code exactly, for long code keep its structure and the parts still being changed). Leave out greetings and anything that no longer matters.';
 
 export const GO_ON = 'Continue exactly where you left off and finish what I asked for. Do not repeat what is already there.';
 
-export const GO_ON_TOOLS = 'Go on with what I asked for. Everything under Done is finished and correct, so do not read or check those files again. If nothing is open any more, tell me in one or two sentences that it is done.';
+export const GO_ON_TOOLS = 'Continue the original request from the summary. Treat it as a checkpoint. Finish the open work and verify the outcomes before reporting completion. A tool running successfully, a file being written, or a remote task returning an answer still requires checking the result against the request.';
 
 export const WRAP_UP = 'Tell me in two or three sentences what is finished and what is still open. Do not use tools now.';
 
