@@ -1,4 +1,5 @@
 import { spawn, ChildProcess } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
@@ -1355,8 +1356,9 @@ export class DeviceManager extends EventEmitter {
         speedAt = Date.now();
 
         if (localReady(f)) {
-          updateProgress(baseDone, 'lan', i + 1, f.name, true);
-          await this.streamLocalFileToSsh(ssh, target, f.localPath!, partPath, finalPath, ctrl, (sent) => {
+          const resumeHint = info.partSize > 0 && info.partSize < f.bytes ? info.partSize : 0;
+          updateProgress(baseDone + resumeHint, 'lan', i + 1, f.name, true);
+          await this.streamLocalFileToSsh(ssh, target, f.localPath!, f.bytes, partPath, finalPath, ctrl, (sent) => {
             updateProgress(baseDone + sent, 'lan', i + 1, f.name);
           });
         } else if (remoteCanHf) {
@@ -1398,23 +1400,31 @@ export class DeviceManager extends EventEmitter {
     }
   }
 
-  private streamLocalFileToSsh(
+  private async streamLocalFileToSsh(
     ssh: SshDeviceConfig,
     target: string,
     localPath: string,
+    totalBytes: number,
     partPath: string,
     finalPath: string,
     ctrl: DownloadController,
     onBytes: (sent: number) => void,
   ): Promise<void> {
+    const httpOk = await this.streamLocalFileViaLanHttp(ssh, target, localPath, totalBytes, partPath, finalPath, ctrl, onBytes);
+    if (httpOk || ctrl.abort.signal.aborted) return;
+
     return new Promise((resolve, reject) => {
       const cmd = `cat > ${shPath(partPath)} && mv -f ${shPath(partPath)} ${shPath(finalPath)}`;
-      const child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, cmd], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+      const child = spawn(
+        'ssh',
+        [...sshBaseArgs(ssh), '-c', 'aes128-gcm@openssh.com', '-o', 'Compression=no', '-T', target, cmd],
+        { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true },
+      );
       ctrl.proc = child;
       let stderr = '';
       let settled = false;
       let sent = 0;
-      const rs = fs.createReadStream(localPath, { highWaterMark: 256 * 1024 });
+      const rs = fs.createReadStream(localPath, { highWaterMark: 1024 * 1024 });
 
       const finish = (err?: Error) => {
         if (settled) return;
@@ -1449,6 +1459,140 @@ export class DeviceManager extends EventEmitter {
         else finish(new Error((stderr || `LAN copy failed (ssh exit ${code})`).trim().slice(0, 240)));
       });
       rs.pipe(child.stdin);
+    });
+  }
+
+  private streamLocalFileViaLanHttp(
+    ssh: SshDeviceConfig,
+    target: string,
+    localPath: string,
+    totalBytes: number,
+    partPath: string,
+    finalPath: string,
+    ctrl: DownloadController,
+    onBytes: (sent: number) => void,
+  ): Promise<boolean> {
+    return new Promise((resolve, reject) => {
+      const token = crypto.randomBytes(24).toString('hex');
+      const expectedPath = `/${token}`;
+      let connected = false;
+      let activeStream: fs.ReadStream | null = null;
+      let activeRes: http.ServerResponse | null = null;
+      let child: ChildProcess | null = null;
+      let settled = false;
+      let stderr = '';
+
+      const srv = http.createServer((req, res) => {
+        if (req.method !== 'GET' || req.url !== expectedPath) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        connected = true;
+        activeRes = res;
+        let start = 0;
+        let end = totalBytes - 1;
+        let status = 200;
+        const range = req.headers.range;
+        if (typeof range === 'string') {
+          const m = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
+          if (m) {
+            start = Number(m[1]);
+            end = m[2] ? Math.min(Number(m[2]), totalBytes - 1) : totalBytes - 1;
+            if (start >= totalBytes || start > end) {
+              res.writeHead(416, { 'Content-Range': `bytes */${totalBytes}` });
+              res.end();
+              return;
+            }
+            status = 206;
+          }
+        }
+        const len = end - start + 1;
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/octet-stream',
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(len),
+        };
+        if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${totalBytes}`;
+        res.writeHead(status, headers);
+
+        let sent = start;
+        onBytes(sent);
+        const rs = fs.createReadStream(localPath, { start, end, highWaterMark: 1024 * 1024 });
+        activeStream = rs;
+        rs.on('data', (chunk: Buffer | string) => {
+          sent += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+          onBytes(sent);
+        });
+        rs.on('error', () => { try { res.destroy(); } catch {} });
+        res.on('close', () => { rs.destroy(); });
+        rs.pipe(res);
+      });
+
+      const cleanup = () => {
+        try { activeStream?.destroy(); } catch {}
+        try { activeRes?.destroy(); } catch {}
+        activeStream = null;
+        activeRes = null;
+        try { srv.close(); } catch {}
+        if (child && ctrl.proc === child) ctrl.proc = null;
+      };
+
+      const finish = (ok: boolean, err?: Error) => {
+        if (settled) return;
+        settled = true;
+        ctrl.abort.signal.removeEventListener('abort', onAbort);
+        cleanup();
+        if (err) reject(err);
+        else resolve(ok);
+      };
+
+      const onAbort = () => {
+        try { child?.kill(); } catch {}
+        finish(false, new Error('Cancelled'));
+      };
+      ctrl.abort.signal.addEventListener('abort', onAbort, { once: true });
+
+      srv.on('error', () => finish(false));
+      srv.listen({ port: 0, host: '::', ipv6Only: false }, () => {
+        if (ctrl.abort.signal.aborted) { finish(false, new Error('Cancelled')); return; }
+        const addr = srv.address();
+        if (!addr || typeof addr === 'string') { finish(false); return; }
+        const port = addr.port;
+        const script = [
+          'if ! command -v curl >/dev/null 2>&1; then exit 42; fi',
+          'CIP="${SSH_CONNECTION%% *}"',
+          'if [ -z "$CIP" ]; then exit 42; fi',
+          'case "$CIP" in *:*) HOST="[${CIP//%/%25}]" ;; *) HOST="$CIP" ;; esac',
+          `PART=${shPath(partPath)}`,
+          `FINAL=${shPath(finalPath)}`,
+          `PSZ=$(stat -c %s "$PART" 2>/dev/null || echo 0); if [ "$PSZ" -gt ${totalBytes} ]; then rm -f "$PART"; elif [ "$PSZ" -eq ${totalBytes} ]; then mv -f "$PART" "$FINAL"; exit 0; fi`,
+          'CPID=""',
+          'trap \'[ -n "$CPID" ] && kill "$CPID" 2>/dev/null || true\' EXIT INT TERM HUP PIPE',
+          `curl -fsS -C - --connect-timeout 4 --no-buffer -o "$PART" "http://$HOST:${port}/${token}" &`,
+          'CPID=$!',
+          'wait "$CPID"',
+          'RC=$?',
+          'CPID=""',
+          'if [ "$RC" -ne 0 ]; then exit "$RC"; fi',
+          'mv -f "$PART" "$FINAL"',
+        ].join('; ');
+
+        child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, script], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+        ctrl.proc = child;
+        child.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+        child.on('error', () => finish(false));
+        child.on('close', (code) => {
+          if (code === 0) {
+            finish(true);
+          } else if (!connected) {
+            // Remote could not reach local HTTP server (e.g. firewall/no curl) — fall back to SSH pipe
+            finish(false);
+          } else {
+            finish(false, new Error((stderr || `LAN HTTP transfer failed (exit ${code})`).trim().slice(0, 240)));
+          }
+        });
+      });
     });
   }
 
