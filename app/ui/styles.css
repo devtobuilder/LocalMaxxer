@@ -2147,5 +2147,8 @@ input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-sele
 .dev-ports .dev-in { width: 126px; }
 .dev-active-note { color: var(--accent-text); align-items: center; }
 .dev-err-note { color: #e5675f; }
+.dev-dl-box { padding: 12px 0; border-top: 1px solid var(--line); }
+.dev-dl-box .mem-top { align-items: center; flex-wrap: wrap; }
+.dev-dl-cancel { margin-left: 6px; }
 .dev-ctl-chip { gap: 5px; }
 .dev-ctl-chip.busy { color: var(--accent-text); border-color: var(--accent); }

@@ -64,7 +64,49 @@ export interface DeviceHardware {
   lastChecked?: number;
 }
 
-export type DeviceStatus = 'offline' | 'idle' | 'loading' | 'loaded' | 'busy' | 'error';
+export type DeviceStatus = 'offline' | 'idle' | 'downloading' | 'loading' | 'loaded' | 'busy' | 'error';
+
+export interface CatalogFileSpec {
+  name: string;
+  url: string;
+  bytes: number;
+  localPath?: string;
+}
+
+export interface CatalogVariant {
+  key: string;
+  model: string;
+  variant: string;
+  name: string;
+  label: string;
+  note: string;
+  dir: string;
+  totalBytes: number;
+  primaryFile: string;
+  onMainPc: boolean;
+  vision?: boolean;
+  turbo?: boolean;
+}
+
+export interface CatalogEntry extends CatalogVariant {
+  files: CatalogFileSpec[];
+}
+
+export interface DeviceDownloadState {
+  key: string;
+  label: string;
+  fileName: string;
+  fileIndex: number;
+  fileCount: number;
+  doneBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  method: 'lan' | 'hf' | 'relay';
+}
+
+export interface DeviceManagerOptions {
+  catalog?: () => CatalogEntry[];
+}
 
 export interface DelegateTaskView {
   id: string;
@@ -84,6 +126,7 @@ export interface DeviceView extends DeviceRecord {
   availableModels: RemoteModelInfo[];
   hardware: DeviceHardware;
   activeTasks: DelegateTaskView[];
+  download: DeviceDownloadState | null;
   error: string | null;
 }
 
@@ -91,6 +134,7 @@ export interface DevicesSnapshot {
   enabled: boolean;
   devices: DeviceView[];
   tasks: DelegateTaskView[];
+  catalog: CatalogVariant[];
   hasDistragent: boolean;
 }
 
@@ -100,6 +144,12 @@ interface StoredConfig {
   devices: DeviceRecord[];
 }
 
+interface DownloadController {
+  abort: AbortController;
+  proc: ChildProcess | null;
+  req: http.ClientRequest | null;
+}
+
 interface RuntimeEntry {
   status: DeviceStatus;
   loadedModel: string | null;
@@ -107,6 +157,8 @@ interface RuntimeEntry {
   hardware: DeviceHardware;
   error: string | null;
   tunnel: ChildProcess | null;
+  download: DeviceDownloadState | null;
+  dlCtrl: DownloadController | null;
 }
 
 interface DelegateTaskInternal extends DelegateTaskView {
@@ -191,6 +243,66 @@ function slugify(s: string): string {
 
 function shQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+function shPath(p: string): string {
+  const clean = p.trim();
+  if (clean === '$HOME' || clean === '~') return '"$HOME"';
+  if (clean.startsWith('$HOME/')) return `"$HOME/"${shQuote(clean.slice(6))}`;
+  if (clean.startsWith('~/')) return `"$HOME/"${shQuote(clean.slice(2))}`;
+  return shQuote(clean);
+}
+
+function httpOpenStream(
+  urlStr: string,
+  opts: { headers?: Record<string, string>; signal?: AbortSignal; onReq?: (req: http.ClientRequest) => void; redirects?: number } = {},
+): Promise<{ status: number; res: http.IncomingMessage; req: http.ClientRequest }> {
+  return new Promise((resolve, reject) => {
+    const left = opts.redirects ?? 6;
+    let parsed: URL;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      reject(new Error(`Invalid URL: ${urlStr}`));
+      return;
+    }
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const req = mod.request(
+      parsed,
+      {
+        method: 'GET',
+        headers: { 'User-Agent': 'LocalMaxxer/1.0', ...(opts.headers ?? {}) },
+        timeout: 30_000,
+      },
+      (res) => {
+        const code = res.statusCode ?? 0;
+        const loc = res.headers.location;
+        if (loc && [301, 302, 303, 307, 308].includes(code) && left > 0) {
+          res.resume();
+          const next = new URL(loc, parsed).toString();
+          httpOpenStream(next, { ...opts, redirects: left - 1 }).then(resolve, reject);
+          return;
+        }
+        resolve({ status: code, res, req });
+      },
+    );
+    opts.onReq?.(req);
+    const onAbort = () => req.destroy(new Error('Cancelled'));
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        req.destroy(new Error('Cancelled'));
+        return;
+      }
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    req.on('timeout', () => req.destroy(new Error('Download connection timed out')));
+    req.on('error', (err) => {
+      opts.signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    });
+    req.on('close', () => opts.signal?.removeEventListener('abort', onAbort));
+    req.end();
+  });
 }
 
 async function resolveSshTarget(ssh: SshDeviceConfig): Promise<{ target: string; updatedHost?: string }> {
@@ -311,6 +423,7 @@ function normalizeHttpBase(raw: string): string {
 
 export class DeviceManager extends EventEmitter {
   private readonly file: string;
+  private readonly catalogFn: () => CatalogEntry[];
   private enabled = false;
   private devices: DeviceRecord[] = [];
   private rt = new Map<string, RuntimeEntry>();
@@ -318,9 +431,10 @@ export class DeviceManager extends EventEmitter {
   private nextTask = 1;
   private autoProbed = false;
 
-  constructor(userDataDir: string) {
+  constructor(userDataDir: string, opts: DeviceManagerOptions = {}) {
     super();
     this.file = path.join(userDataDir, 'devices.json');
+    this.catalogFn = opts.catalog ?? (() => []);
     this.loadFromDisk();
   }
 
@@ -334,10 +448,20 @@ export class DeviceManager extends EventEmitter {
         hardware: { online: false },
         error: null,
         tunnel: null,
+        download: null,
+        dlCtrl: null,
       };
       this.rt.set(id, e);
     }
     return e;
+  }
+
+  private publicCatalog(): CatalogVariant[] {
+    try {
+      return this.catalogFn().map(({ files: _files, ...rest }) => rest);
+    } catch {
+      return [];
+    }
   }
 
   private loadFromDisk(): void {
@@ -431,6 +555,7 @@ export class DeviceManager extends EventEmitter {
         availableModels: r.availableModels,
         hardware: r.hardware,
         activeTasks,
+        download: r.download ? { ...r.download } : null,
         error: r.error,
       };
     });
@@ -438,6 +563,7 @@ export class DeviceManager extends EventEmitter {
       enabled: this.enabled,
       devices: list,
       tasks: allTasks,
+      catalog: this.publicCatalog(),
       hasDistragent: fs.existsSync(DISTRAGENT_CONFIG),
     };
   }
@@ -526,6 +652,7 @@ export class DeviceManager extends EventEmitter {
   }
 
   async removeDevice(id: string): Promise<DevicesSnapshot> {
+    this.cancelDownload(id);
     await this.unloadDevice(id).catch(() => undefined);
     this.devices = this.devices.filter((d) => d.id !== id);
     this.rt.delete(id);
@@ -670,7 +797,7 @@ export class DeviceManager extends EventEmitter {
       'echo "===RAM==="',
       'free -m | awk \'/^Mem:/{print $3","$2}\' 2>/dev/null || echo "0,0"',
       'echo "===MODELS==="',
-      `find ${modelDir} -maxdepth 3 -type f -name '*.gguf' -printf '%s\\t%p\\n' 2>/dev/null | sort -k2 || true`,
+      `find ${shPath(modelDir)} -maxdepth 4 -type f -name '*.gguf' -printf '%s\\t%p\\n' 2>/dev/null | sort -k2 || true`,
       'echo "===RUNNING==="',
       `ps -eo args | grep -E "llama-server.*--port[= ]${ssh.remotePort}\\b" | grep -v grep | head -n 1 || true`,
     ].join('; ');
@@ -780,21 +907,423 @@ export class DeviceManager extends EventEmitter {
     }
     if (dirty) this.saveToDisk();
 
-    if (runningModel) {
-      r.loadedModel = runningModel;
-      if (r.tunnel && !r.tunnel.killed) {
-        r.status = 'loaded';
+    if (r.status !== 'downloading') {
+      if (runningModel) {
+        r.loadedModel = runningModel;
+        if (r.tunnel && !r.tunnel.killed) {
+          r.status = 'loaded';
+        } else {
+          await this.openSshTunnel(d, r);
+          const ok = await this.waitHealth(`http://127.0.0.1:${ssh.localPort}`, 5000);
+          r.status = ok ? 'loaded' : 'idle';
+        }
       } else {
-        await this.openSshTunnel(d, r);
-        const ok = await this.waitHealth(`http://127.0.0.1:${ssh.localPort}`, 5000);
-        r.status = ok ? 'loaded' : 'idle';
+        r.loadedModel = null;
+        r.status = 'idle';
       }
-    } else {
-      r.loadedModel = null;
-      r.status = 'idle';
     }
     this.notify();
     return { ok: true, snapshot: this.snapshot() };
+  }
+
+  downloadModel(id: string, catalogKey: string): { ok: boolean; error?: string; snapshot: DevicesSnapshot } {
+    const d = this.devices.find((x) => x.id === id);
+    if (!d) return { ok: false, error: 'Device not found.', snapshot: this.snapshot() };
+    if (d.type !== 'ssh' || !d.ssh) {
+      return { ok: false, error: 'Automatic model download is only supported for SSH devices.', snapshot: this.snapshot() };
+    }
+    const r = this.ensureRuntime(id);
+    if (r.status === 'downloading') {
+      return { ok: false, error: 'A download is already in progress on this device.', snapshot: this.snapshot() };
+    }
+    if (r.status === 'loading' || r.status === 'loaded' || r.status === 'busy') {
+      return { ok: false, error: 'Unload this device before downloading a new model.', snapshot: this.snapshot() };
+    }
+    let entry: CatalogEntry | undefined;
+    try {
+      entry = this.catalogFn().find((c) => c.key === catalogKey);
+    } catch {}
+    if (!entry || entry.files.length === 0) {
+      return { ok: false, error: 'Model variant not found in LocalMaxxer catalog.', snapshot: this.snapshot() };
+    }
+
+    const ctrl: DownloadController = { abort: new AbortController(), proc: null, req: null };
+    r.dlCtrl = ctrl;
+    r.status = 'downloading';
+    r.error = null;
+    r.download = {
+      key: entry.key,
+      label: `${entry.name} (${entry.label})`,
+      fileName: entry.files[0].name,
+      fileIndex: 1,
+      fileCount: entry.files.length,
+      doneBytes: 0,
+      totalBytes: entry.totalBytes,
+      speedBps: 0,
+      method: entry.onMainPc ? 'lan' : 'hf',
+    };
+    this.notify();
+    void this.runDownload(d, r, entry, ctrl);
+    return { ok: true, snapshot: this.snapshot() };
+  }
+
+  cancelDownload(id: string): DevicesSnapshot {
+    const r = this.rt.get(id);
+    if (r?.dlCtrl) {
+      const ctrl = r.dlCtrl;
+      r.dlCtrl = null;
+      ctrl.abort.abort();
+      try { ctrl.req?.destroy(); } catch {}
+      try { ctrl.proc?.kill(); } catch {}
+      r.download = null;
+      r.status = r.hardware.online ? 'idle' : 'offline';
+      r.error = null;
+      this.notify();
+    }
+    return this.snapshot();
+  }
+
+  private async runDownload(d: DeviceRecord, r: RuntimeEntry, entry: CatalogEntry, ctrl: DownloadController): Promise<void> {
+    const ssh = d.ssh!;
+    const baseDir = (ssh.remoteModelDir || '$HOME/.local/share/ai-workbench/models').replace(/\/+$/, '');
+    const remoteDir = `${baseDir}/${entry.model}/${entry.dir}`;
+    const signal = ctrl.abort.signal;
+
+    const localReady = (f: CatalogFileSpec): boolean => {
+      if (!f.localPath) return false;
+      try {
+        return fs.statSync(f.localPath).size === f.bytes;
+      } catch {
+        return false;
+      }
+    };
+
+    const needsInternet = entry.files.some((f) => !localReady(f));
+    const sizeChecks = entry.files.map((f) => {
+      const fin = `${remoteDir}/${f.name}`;
+      const part = `${fin}.part`;
+      return `echo "SZ:${f.name}:$(stat -c %s ${shPath(fin)} 2>/dev/null || echo -1):$(stat -c %s ${shPath(part)} 2>/dev/null || echo 0)"`;
+    });
+    const prepCmd = [
+      `mkdir -p ${shPath(remoteDir)}`,
+      needsInternet
+        ? 'if command -v curl >/dev/null 2>&1 && curl -fsI --connect-timeout 5 https://huggingface.co >/dev/null 2>&1; then echo "HF_OK"; else echo "HF_NO"; fi'
+        : 'echo "HF_SKIP"',
+      ...sizeChecks,
+    ].join('; ');
+
+    let lastPush = 0;
+    let speedBytes = 0;
+    let speedAt = Date.now();
+    let lastDone = 0;
+    const updateProgress = (doneBytes: number, method: 'lan' | 'hf' | 'relay', fileIndex: number, fileName: string, force = false) => {
+      if (!r.download || signal.aborted) return;
+      const now = Date.now();
+      const clamped = Math.max(0, Math.min(doneBytes, entry.totalBytes));
+      if (clamped >= lastDone) {
+        speedBytes += clamped - lastDone;
+      } else {
+        speedBytes = 0;
+        speedAt = now;
+      }
+      lastDone = clamped;
+      const dt = (now - speedAt) / 1000;
+      if (dt >= 1.5) {
+        r.download.speedBps = Math.round(speedBytes / dt);
+        speedBytes = 0;
+        speedAt = now;
+      }
+      r.download.doneBytes = clamped;
+      r.download.method = method;
+      r.download.fileIndex = fileIndex;
+      r.download.fileName = fileName;
+      if (force || now - lastPush >= 500) {
+        lastPush = now;
+        this.notify();
+      }
+    };
+
+    try {
+      const prep = await runSshCommand(ssh, prepCmd, 25_000);
+      if (signal.aborted) return;
+      if (prep.updatedHost && ssh.host !== prep.updatedHost) {
+        ssh.host = prep.updatedHost;
+        this.saveToDisk();
+      }
+      if (!prep.ok) {
+        throw new Error((prep.stderr || prep.stdout || 'Could not connect to remote device over SSH.').trim().slice(0, 240));
+      }
+
+      const remoteCanHf = prep.stdout.includes('HF_OK');
+      const existing = new Map<string, { finalSize: number; partSize: number }>();
+      for (const line of prep.stdout.split(/\r?\n/)) {
+        if (!line.startsWith('SZ:')) continue;
+        const parts = line.split(':');
+        if (parts.length >= 4) {
+          const partSize = Number(parts.pop());
+          const finalSize = Number(parts.pop());
+          const name = parts.slice(1).join(':');
+          existing.set(name, {
+            finalSize: Number.isFinite(finalSize) ? finalSize : -1,
+            partSize: Number.isFinite(partSize) ? partSize : 0,
+          });
+        }
+      }
+
+      const { target, updatedHost } = await resolveSshTarget(ssh);
+      if (updatedHost && ssh.host !== updatedHost) {
+        ssh.host = updatedHost;
+        this.saveToDisk();
+      }
+
+      let baseDone = 0;
+      for (let i = 0; i < entry.files.length; i += 1) {
+        if (signal.aborted) return;
+        const f = entry.files[i];
+        const finalPath = `${remoteDir}/${f.name}`;
+        const partPath = `${finalPath}.part`;
+        const info = existing.get(f.name) ?? { finalSize: -1, partSize: 0 };
+
+        if (info.finalSize === f.bytes) {
+          baseDone += f.bytes;
+          updateProgress(baseDone, r.download?.method ?? 'lan', i + 1, f.name, true);
+          continue;
+        }
+
+        speedBytes = 0;
+        speedAt = Date.now();
+
+        if (localReady(f)) {
+          updateProgress(baseDone, 'lan', i + 1, f.name, true);
+          await this.streamLocalFileToSsh(ssh, target, f.localPath!, partPath, finalPath, ctrl, (sent) => {
+            updateProgress(baseDone + sent, 'lan', i + 1, f.name);
+          });
+        } else if (remoteCanHf) {
+          updateProgress(baseDone + Math.min(info.partSize, f.bytes), 'hf', i + 1, f.name, true);
+          await this.downloadRemoteViaCurl(ssh, target, f.url, partPath, finalPath, ctrl, (remoteSize) => {
+            updateProgress(baseDone + Math.min(remoteSize, f.bytes), 'hf', i + 1, f.name);
+          });
+        } else {
+          const resumeFrom = info.partSize > 0 && info.partSize < f.bytes ? info.partSize : 0;
+          updateProgress(baseDone + resumeFrom, 'relay', i + 1, f.name, true);
+          await this.relayHttpToSsh(ssh, target, f.url, partPath, finalPath, resumeFrom, ctrl, (fileBytes) => {
+            updateProgress(baseDone + Math.min(fileBytes, f.bytes), 'relay', i + 1, f.name);
+          });
+        }
+
+        if (signal.aborted) return;
+        baseDone += f.bytes;
+        updateProgress(baseDone, r.download?.method ?? 'hf', i + 1, f.name, true);
+      }
+
+      if (signal.aborted) return;
+      r.dlCtrl = null;
+      r.download = null;
+      r.status = 'idle';
+      await this.probeDevice(d.id);
+      const matched = r.availableModels.find((m) => m.id === entry.primaryFile)
+        ?? r.availableModels.find((m) => m.path?.endsWith(`/${entry.primaryFile}`));
+      d.selectedModel = matched?.id ?? entry.primaryFile;
+      this.saveToDisk();
+      r.error = null;
+      this.notify();
+    } catch (err) {
+      if (signal.aborted) return;
+      r.dlCtrl = null;
+      r.download = null;
+      r.status = r.hardware.online ? 'idle' : 'offline';
+      r.error = `Download failed: ${err instanceof Error ? err.message : String(err)}`.slice(0, 280);
+      this.notify();
+    }
+  }
+
+  private streamLocalFileToSsh(
+    ssh: SshDeviceConfig,
+    target: string,
+    localPath: string,
+    partPath: string,
+    finalPath: string,
+    ctrl: DownloadController,
+    onBytes: (sent: number) => void,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const cmd = `cat > ${shPath(partPath)} && mv -f ${shPath(partPath)} ${shPath(finalPath)}`;
+      const child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, cmd], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+      ctrl.proc = child;
+      let stderr = '';
+      let settled = false;
+      let sent = 0;
+      const rs = fs.createReadStream(localPath, { highWaterMark: 256 * 1024 });
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (ctrl.proc === child) ctrl.proc = null;
+        rs.destroy();
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onAbort = () => {
+        rs.destroy();
+        try { child.kill(); } catch {}
+        finish(new Error('Cancelled'));
+      };
+      ctrl.abort.signal.addEventListener('abort', onAbort, { once: true });
+
+      child.stderr.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+      child.stdin.on('error', () => { /* handled by child close */ });
+      rs.on('data', (chunk: Buffer | string) => {
+        sent += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+        onBytes(sent);
+      });
+      rs.on('error', (err) => {
+        try { child.kill(); } catch {}
+        finish(err);
+      });
+      child.on('error', (err) => finish(err));
+      child.on('close', (code) => {
+        ctrl.abort.signal.removeEventListener('abort', onAbort);
+        if (code === 0) finish();
+        else finish(new Error((stderr || `LAN copy failed (ssh exit ${code})`).trim().slice(0, 240)));
+      });
+      rs.pipe(child.stdin);
+    });
+  }
+
+  private downloadRemoteViaCurl(
+    ssh: SshDeviceConfig,
+    target: string,
+    url: string,
+    partPath: string,
+    finalPath: string,
+    ctrl: DownloadController,
+    onRemoteSize: (bytes: number) => void,
+  ): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const script = [
+        `PART=${shPath(partPath)}`,
+        `FINAL=${shPath(finalPath)}`,
+        'ERRF="$PART.err"',
+        'CPID=""',
+        'trap \'[ -n "$CPID" ] && kill "$CPID" 2>/dev/null || true\' EXIT INT TERM HUP PIPE',
+        `curl -fSL -C - --retry 3 --retry-delay 2 -o "$PART" ${shQuote(url)} >/dev/null 2>"$ERRF" &`,
+        'CPID=$!',
+        'while kill -0 "$CPID" 2>/dev/null; do SZ=$(stat -c %s "$PART" 2>/dev/null || echo 0); echo "BYTES:$SZ" || { kill "$CPID" 2>/dev/null; exit 1; }; sleep 1; done',
+        'wait "$CPID"',
+        'RC=$?',
+        'CPID=""',
+        'if [ "$RC" -ne 0 ]; then tail -n 5 "$ERRF" >&2 2>/dev/null; rm -f "$ERRF"; exit "$RC"; fi',
+        'rm -f "$ERRF"',
+        'mv -f "$PART" "$FINAL"',
+      ].join('; ');
+
+      const child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+      ctrl.proc = child;
+      let stderr = '';
+      let buf = '';
+      let settled = false;
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (ctrl.proc === child) ctrl.proc = null;
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onAbort = () => {
+        try { child.kill(); } catch {}
+        finish(new Error('Cancelled'));
+      };
+      ctrl.abort.signal.addEventListener('abort', onAbort, { once: true });
+
+      child.stdout.on('data', (d: Buffer) => {
+        buf += d.toString('utf8');
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.startsWith('BYTES:')) {
+            const n = Number(line.slice(6).trim());
+            if (Number.isFinite(n)) onRemoteSize(n);
+          }
+        }
+      });
+      child.stderr.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+      child.on('error', (err) => finish(err));
+      child.on('close', (code) => {
+        ctrl.abort.signal.removeEventListener('abort', onAbort);
+        if (code === 0) finish();
+        else finish(new Error((stderr || `Remote curl failed (exit ${code})`).trim().slice(0, 240)));
+      });
+    });
+  }
+
+  private async relayHttpToSsh(
+    ssh: SshDeviceConfig,
+    target: string,
+    url: string,
+    partPath: string,
+    finalPath: string,
+    resumeFrom: number,
+    ctrl: DownloadController,
+    onFileBytes: (bytes: number) => void,
+  ): Promise<void> {
+    const headers: Record<string, string> = resumeFrom > 0 ? { Range: `bytes=${resumeFrom}-` } : {};
+    const { status, res } = await httpOpenStream(url, {
+      headers,
+      signal: ctrl.abort.signal,
+      onReq: (req) => { ctrl.req = req; },
+    });
+    if (status < 200 || status >= 300) {
+      res.resume();
+      throw new Error(`Hugging Face returned HTTP ${status}`);
+    }
+    const append = status === 206 && resumeFrom > 0;
+    let fileBytes = append ? resumeFrom : 0;
+
+    return new Promise((resolve, reject) => {
+      const cmd = `cat ${append ? '>>' : '>'} ${shPath(partPath)} && mv -f ${shPath(partPath)} ${shPath(finalPath)}`;
+      const child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, cmd], { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+      ctrl.proc = child;
+      let stderr = '';
+      let settled = false;
+
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (ctrl.proc === child) ctrl.proc = null;
+        ctrl.req = null;
+        res.destroy();
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const onAbort = () => {
+        res.destroy();
+        try { child.kill(); } catch {}
+        finish(new Error('Cancelled'));
+      };
+      ctrl.abort.signal.addEventListener('abort', onAbort, { once: true });
+
+      child.stderr.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+      child.stdin.on('error', () => { /* handled by child close */ });
+      res.on('data', (chunk: Buffer) => {
+        fileBytes += chunk.length;
+        onFileBytes(fileBytes);
+      });
+      res.on('error', (err) => {
+        try { child.kill(); } catch {}
+        finish(err);
+      });
+      child.on('error', (err) => finish(err));
+      child.on('close', (code) => {
+        ctrl.abort.signal.removeEventListener('abort', onAbort);
+        if (code === 0) finish();
+        else finish(new Error((stderr || `Relay transfer failed (ssh exit ${code})`).trim().slice(0, 240)));
+      });
+      res.pipe(child.stdin);
+    });
   }
 
   private async openSshTunnel(d: DeviceRecord, r: RuntimeEntry): Promise<void> {
@@ -1224,6 +1753,12 @@ export class DeviceManager extends EventEmitter {
       if (t.status === 'running') t.abort.abort();
     }
     for (const r of this.rt.values()) {
+      if (r.dlCtrl) {
+        r.dlCtrl.abort.abort();
+        try { r.dlCtrl.req?.destroy(); } catch {}
+        try { r.dlCtrl.proc?.kill(); } catch {}
+        r.dlCtrl = null;
+      }
       if (r.tunnel) {
         try { r.tunnel.kill(); } catch {}
         r.tunnel = null;

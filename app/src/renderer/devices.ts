@@ -1,8 +1,8 @@
 import { fmt, h, icon, PC } from './dom.js';
 import { select, type Choice } from './select.js';
 import { faceOf } from './explore.js';
-import { ctxWord, faceName } from './facts.js';
-import type { DeviceRecord, DevicesSnapshot, DeviceView, ModelRec, RemoteModelInfo } from './api.js';
+import { ctxWord, faceName, sizeWord } from './facts.js';
+import type { CatalogVariant, DeviceDownloadState, DeviceRecord, DevicesSnapshot, DeviceView, ModelRec, RemoteModelInfo } from './api.js';
 
 export interface DevicesUiDeps {
   localSummary: () => { gpu: string; vram: string; ram: string; model: string; loaded: boolean };
@@ -14,6 +14,7 @@ export interface DevicesUiDeps {
 const STATUS_LABEL: Record<string, string> = {
   offline: 'Offline',
   idle: 'Off',
+  downloading: 'Downloading…',
   loading: 'Loading…',
   loaded: 'Loaded',
   busy: 'Working…',
@@ -68,9 +69,40 @@ function formatRemoteModel(raw: string): { label: string; quant?: string; maker:
   return { label, quant, maker: faceName(raw.toLowerCase()) };
 }
 
+function fmtSpeed(bps: number): string {
+  if (!bps || bps < 1024) return '';
+  if (bps >= 1e9) return `${(bps / 1e9).toFixed(1)} GB/s`;
+  if (bps >= 1e6) return `${(bps / 1e6).toFixed(1)} MB/s`;
+  return `${Math.round(bps / 1e3)} KB/s`;
+}
+
+function downloadBlock(dl: DeviceDownloadState, onCancel: () => void): HTMLElement {
+  const pct = dl.totalBytes > 0 ? Math.min(100, (100 * dl.doneBytes) / dl.totalBytes) : 0;
+  const verb = dl.method === 'lan'
+    ? 'Copying over LAN'
+    : dl.method === 'relay'
+      ? `Downloading via this ${PC}`
+      : 'Downloading';
+  const speed = fmtSpeed(dl.speedBps);
+  const sub = dl.fileCount > 1
+    ? `Part ${dl.fileIndex} of ${dl.fileCount} · ${dl.fileName}`
+    : dl.fileName;
+  return h('div', { class: 'mem-row dev-dl-box' },
+    h('div', { class: 'mem-top' },
+      h('span', { class: 'mem-label' }, `${verb} · ${dl.label}`),
+      h('span', { class: 'mem-val' }, `${Math.round(pct)}%`),
+      h('span', { class: 'mem-of' }, `${sizeWord(dl.doneBytes)} of ${sizeWord(dl.totalBytes)}${speed ? ` · ${speed}` : ''}`),
+      h('button', { class: 'btn btn-sm btn-ghost dev-dl-cancel', type: 'button', onclick: onCancel }, 'Cancel'),
+    ),
+    h('div', { class: 'mem-bar' }, h('div', { class: 'mem-fill', style: { width: `${pct.toFixed(1)}%` } })),
+    h('div', { class: 'mem-note' }, sub),
+  );
+}
+
 export function createDevicesSection(deps: DevicesUiDeps) {
-  let snap: DevicesSnapshot = { enabled: false, devices: [], tasks: [], hasDistragent: false };
+  let snap: DevicesSnapshot = { enabled: false, devices: [], tasks: [], catalog: [], hasDistragent: false };
   const busyIds = new Set<string>();
+  const activeDownloads = new Map<string, string>();
   let editing: (Partial<DeviceRecord> & { isNew?: boolean }) | null = null;
   let formType: 'ssh' | 'http' = 'ssh';
   const root = h('div', { class: 'dev-wrap' });
@@ -248,9 +280,11 @@ export function createDevicesSection(deps: DevicesUiDeps) {
   function modelChoicesFor(d: DeviceView): Choice[] {
     const out: Choice[] = [];
     const seen = new Set<string>();
+    const installedLower = new Set<string>();
     const addRemote = (m: RemoteModelInfo) => {
       if (seen.has(m.id)) return;
       seen.add(m.id);
+      installedLower.add(m.id.toLowerCase());
       const parsed = formatRemoteModel(m.id);
       const subParts = [m.sizeGb ? `${m.sizeGb} GB` : '', 'Installed on this device', m.turbo ? 'Turbo drafter ready' : ''].filter(Boolean);
       out.push({
@@ -265,21 +299,36 @@ export function createDevicesSection(deps: DevicesUiDeps) {
 
     for (const m of d.availableModels) addRemote(m);
 
-    // Include LocalMaxxer's own catalog models (matching its native model selector)
-    for (const cm of deps.catalogModels()) {
-      if (seen.has(cm.id)) continue;
-      const installed = d.availableModels.find((rm) => rm.id.toLowerCase().includes(cm.id.toLowerCase().split('-')[0]));
-      if (installed) continue;
-      seen.add(cm.id);
-      out.push({
-        value: cm.id,
-        label: cm.name,
-        tag: cm.turbo ? 'Turbo' : undefined,
-        sub: `Not downloaded on ${d.name} yet`,
-        disabled: d.type === 'ssh',
-        pic: () => faceOf(faceName(cm.id), 22),
-        sees: !!cm.vision,
-      });
+    // Downloadable LocalMaxxer catalog variants for SSH devices (click to download automatically)
+    if (d.type === 'ssh' && snap.catalog?.length) {
+      const vramTotal = d.hardware.vramTotalGb ?? (d.vramGb || 0);
+      const ramTotal = d.hardware.ramTotalGb ?? (d.ramGb || 0);
+      const sorted = snap.catalog.slice().sort((a, b) => a.totalBytes - b.totalBytes);
+      const addCatalog = (c: CatalogVariant) => {
+        if (installedLower.has(c.primaryFile.toLowerCase())) return;
+        const val = `dl:${c.key}`;
+        if (seen.has(val)) return;
+        seen.add(val);
+        const gb = c.totalBytes / 1e9;
+        let fit = '';
+        if (vramTotal > 0 && gb <= vramTotal - 0.5) fit = 'Fits in VRAM';
+        else if (vramTotal > 0 && ramTotal > 0 && gb <= vramTotal + ramTotal - 1.5) fit = 'VRAM + RAM';
+        else if (vramTotal > 0 && ramTotal > 0) fit = 'Larger than RAM';
+        const subParts = [
+          sizeWord(c.totalBytes),
+          c.onMainPc ? 'Copy over LAN' : `Download to ${d.name}`,
+          fit,
+        ].filter(Boolean);
+        out.push({
+          value: val,
+          label: c.name,
+          tag: c.label,
+          sub: subParts.join(' · '),
+          pic: () => faceOf(faceName(c.model), 22),
+          sees: !!c.vision,
+        });
+      };
+      for (const c of sorted) addCatalog(c);
     }
 
     if (d.selectedModel && !seen.has(d.selectedModel)) {
@@ -299,7 +348,8 @@ export function createDevicesSection(deps: DevicesUiDeps) {
   }
 
   function renderDeviceCard(d: DeviceView): HTMLElement {
-    const busy = busyIds.has(d.id) || d.status === 'loading';
+    const downloading = d.status === 'downloading' || Boolean(d.download);
+    const busy = busyIds.has(d.id) || d.status === 'loading' || downloading;
     const loaded = d.status === 'loaded' || d.status === 'busy';
     const gpuName = d.hardware.gpu || d.gpu || 'Not scanned yet';
     const vramTotal = d.hardware.vramTotalGb ?? (d.vramGb || undefined);
@@ -321,6 +371,33 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       }
       render();
       deps.onChange();
+    };
+
+    const onDownloadModel = async (catalogKey: string) => {
+      const entry = snap.catalog.find((c) => c.key === catalogKey);
+      const label = entry ? `${entry.name} (${entry.label})` : catalogKey;
+      const res = await window.lmx.devicesDownload(d.id, catalogKey);
+      if (!res) return;
+      snap = res.snapshot;
+      if (!res.ok) {
+        deps.toast(res.error ?? `Could not start download on ${d.name}.`);
+      } else {
+        activeDownloads.set(d.id, label);
+        deps.toast(entry?.onMainPc ? `Copying ${label} over LAN to ${d.name}…` : `Downloading ${label} to ${d.name}…`);
+      }
+      render();
+      deps.onChange();
+    };
+
+    const onCancelDownload = async () => {
+      activeDownloads.delete(d.id);
+      const next = await window.lmx.devicesCancelDownload(d.id);
+      if (next) {
+        snap = next;
+        deps.toast(`Cancelled download on ${d.name}.`);
+        render();
+        deps.onChange();
+      }
     };
 
     const onLoadToggle = async () => {
@@ -419,12 +496,27 @@ export function createDevicesSection(deps: DevicesUiDeps) {
         headerActs,
       ),
       hwBlock,
+      d.download ? downloadBlock(d.download, () => void onCancelDownload()) : null,
       setRow(
         'Model',
-        d.availableModels.length
-          ? `${d.availableModels.length} ${d.availableModels.length === 1 ? 'model' : 'models'} installed on this device.`
-          : 'Click Scan to list models on this device.',
-        select(modelChoices, d.selectedModel, (v) => void savePatch({ selectedModel: v }), { cls: 'sel-plain', width: 320, disabled: busy || loaded }),
+        d.download
+          ? `Downloading ${d.download.label}…`
+          : d.type === 'ssh'
+            ? (d.availableModels.length
+              ? `${d.availableModels.length} installed · select any other model to download automatically.`
+              : `Select any model to download to ${d.name}, or click Scan.`)
+            : (d.availableModels.length
+              ? `${d.availableModels.length} ${d.availableModels.length === 1 ? 'model' : 'models'} available on this endpoint.`
+              : 'Click Scan to list models on this endpoint.'),
+        select(
+          modelChoices,
+          d.selectedModel,
+          (v) => {
+            if (v.startsWith('dl:')) void onDownloadModel(v.slice(3));
+            else void savePatch({ selectedModel: v });
+          },
+          { cls: 'sel-plain', width: 320, disabled: busy || loaded },
+        ),
       ),
       d.type === 'ssh'
         ? setRow(
@@ -560,6 +652,16 @@ export function createDevicesSection(deps: DevicesUiDeps) {
     el: root,
     update(next: DevicesSnapshot) {
       snap = next;
+      for (const d of snap.devices) {
+        if (d.download) {
+          activeDownloads.set(d.id, d.download.label);
+        } else if (activeDownloads.has(d.id)) {
+          const doneLabel = activeDownloads.get(d.id)!;
+          activeDownloads.delete(d.id);
+          if (d.error) deps.toast(`${d.name}: ${d.error}`);
+          else deps.toast(`${d.name}: ${doneLabel} is downloaded and ready to load.`);
+        }
+      }
       render();
     },
     refresh() {

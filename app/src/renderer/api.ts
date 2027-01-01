@@ -174,6 +174,8 @@ export interface LmxBridge {
   devicesProbe(id: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
   devicesLoad(id: string, model?: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
   devicesUnload(id: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
+  devicesDownload(id: string, catalogKey: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
+  devicesCancelDownload(id: string): Promise<DevicesSnapshot | null>;
   devicesImportDistragent(): Promise<{ ok: boolean; imported: number; error?: string; snapshot: DevicesSnapshot } | null>;
 }
 
@@ -235,7 +237,34 @@ export interface DeviceHardware {
   lastChecked?: number;
 }
 
-export type DeviceStatus = 'offline' | 'idle' | 'loading' | 'loaded' | 'busy' | 'error';
+export type DeviceStatus = 'offline' | 'idle' | 'downloading' | 'loading' | 'loaded' | 'busy' | 'error';
+
+export interface CatalogVariant {
+  key: string;
+  model: string;
+  variant: string;
+  name: string;
+  label: string;
+  note: string;
+  dir: string;
+  totalBytes: number;
+  primaryFile: string;
+  onMainPc: boolean;
+  vision?: boolean;
+  turbo?: boolean;
+}
+
+export interface DeviceDownloadState {
+  key: string;
+  label: string;
+  fileName: string;
+  fileIndex: number;
+  fileCount: number;
+  doneBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  method: 'lan' | 'hf' | 'relay';
+}
 
 export interface DelegateTaskView {
   id: string;
@@ -255,6 +284,7 @@ export interface DeviceView extends DeviceRecord {
   availableModels: RemoteModelInfo[];
   hardware: DeviceHardware;
   activeTasks: DelegateTaskView[];
+  download: DeviceDownloadState | null;
   error: string | null;
 }
 
@@ -262,6 +292,7 @@ export interface DevicesSnapshot {
   enabled: boolean;
   devices: DeviceView[];
   tasks: DelegateTaskView[];
+  catalog: CatalogVariant[];
   hasDistragent: boolean;
 }
 

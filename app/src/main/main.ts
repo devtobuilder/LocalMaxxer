@@ -17,7 +17,7 @@ import type { Forecast, ModelInfo } from './finder';
 import { mediaList, openMedia } from './media';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
-import { DeviceManager, type DeviceRecord } from './devices';
+import { DeviceManager, type CatalogEntry, type DeviceRecord } from './devices';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
@@ -127,8 +127,62 @@ const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData
   engine: () => enginePath(),
   app: () => (app.isPackaged ? process.env.APPIMAGE ?? process.execPath : ''),
 });
+const NON_CHAT_DEVICE_MODELS = new Set(['whisper', 'kokoro', 'qwen-image-2.1-turbo', 'pictures', 'minimax-h3', 'movies']);
+const DEVICE_MODEL_NAMES: Record<string, string> = {
+  'qwen4-35b-a3b': 'Qwen 4',
+  'qwen4-35b-a3b-uncensored': 'Qwen 4 Uncensored',
+  'lfm2.5-8b-a1b': 'LFM 2.5 8B-A1B',
+  'muse-glimmer-1.5-30b': 'Muse Glimmer 1.5 30B',
+  'nemochonk-nano-95b': 'NemoChonk Nano 95B',
+  'deepseek-v4.1-flash': 'DeepSeek V4.1 Flash',
+};
+
+function buildDeviceCatalog(): CatalogEntry[] {
+  const all = downloads.all();
+  const root = modelsDir();
+  const visionModels = new Set(all.filter((v) => v.eyes).map((v) => v.model));
+  const turboModels = new Set(all.filter((v) => v.drafter).map((v) => v.model));
+  const out: CatalogEntry[] = [];
+  for (const v of all) {
+    if (v.drafter || v.eyes || NON_CHAT_DEVICE_MODELS.has(v.model)) continue;
+    if (v.info?.media === 'image' || v.info?.media === 'video') continue;
+    const files = v.files
+      .map((f, idx) => ({ f, idx }))
+      .filter(({ f }) => f.path.toLowerCase().endsWith('.gguf'))
+      .map(({ f, idx }) => {
+        const name = path.posix.basename(f.path);
+        const url = f.url ?? `https://huggingface.co/${v.repo}/resolve/${v.revision}/${f.path.split('/').map(encodeURIComponent).join('/')}`;
+        const candidate = v.from?.[idx] ?? path.join(root, v.model, v.dir, name);
+        let localPath: string | undefined;
+        try {
+          if (candidate && fsSync.statSync(candidate).size === f.bytes) localPath = candidate;
+        } catch {}
+        return { name, url, bytes: f.bytes, localPath };
+      });
+    if (!files.length) continue;
+    const primary = files.find((f) => /-00001-of-/i.test(f.name)) ?? files[0];
+    const totalBytes = files.reduce((sum, f) => sum + f.bytes, 0);
+    out.push({
+      key: `${v.model}/${v.id}`,
+      model: v.model,
+      variant: v.id,
+      name: v.info?.short || v.info?.name || DEVICE_MODEL_NAMES[v.model] || v.model,
+      label: v.label,
+      note: v.note,
+      dir: v.dir,
+      totalBytes,
+      primaryFile: primary.name,
+      onMainPc: files.every((f) => Boolean(f.localPath)),
+      vision: Boolean(v.info?.sees || visionModels.has(v.model)),
+      turbo: turboModels.has(v.model),
+      files,
+    });
+  }
+  return out;
+}
+
 let devicesMgr: DeviceManager | null = null;
-const devices = (): DeviceManager => (devicesMgr ??= new DeviceManager(app.getPath('userData')));
+const devices = (): DeviceManager => (devicesMgr ??= new DeviceManager(app.getPath('userData'), { catalog: buildDeviceCatalog }));
 
 const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
   'qwen4-35b-a3b': { repos: ['unsloth/Qwen4-35B-A3B-GGUF', 'ggml-org/Qwen4-35B-A3B-GGUF'] },
@@ -1376,6 +1430,14 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:devicesUnload', async (e, id: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
       return devices().unloadDevice(id);
+    });
+    ipcMain.handle('lmx:devicesDownload', (e, id: unknown, catalogKey: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string' || typeof catalogKey !== 'string') return null;
+      return devices().downloadModel(id, catalogKey);
+    });
+    ipcMain.handle('lmx:devicesCancelDownload', (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().cancelDownload(id);
     });
     ipcMain.handle('lmx:devicesImportDistragent', (e) => (fromOurUI(e.senderFrame?.url) ? devices().importFromDistragent() : null));
 
