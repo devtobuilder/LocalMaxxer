@@ -2565,10 +2565,13 @@ export class DeviceManager extends EventEmitter {
     const model = r.loadedModel || d.selectedModel || d.id;
     const id = `t${this.nextTask++}`;
     const abort = new AbortController();
+    const noToolsRule = 'STRICT RULE: You have NO shell, NO tools, and NO access to local files or folders. Work strictly from the data, hex dumps, logs, or code pasted into the user message. NEVER claim to have run commands, inspected files on disk, or observed tool output—if required file data is missing, state clearly what bytes/files you need or return a script for the main agent to run.';
     const messages: Array<{ role: string; content: string }> = [
       {
         role: 'system',
-        content: system?.trim() || `You are ${d.name} (${d.role}), a specialist remote agent assisting LocalMaxxer. You have NO shell, NO tools, and NO access to local files. Work strictly from the data, hex dumps, logs, or code provided in the prompt—NEVER claim to have run commands, read files from disk, or observed tool output. If data is missing, say so clearly or provide a script/patch for the main agent to run. Answer concisely, accurately, and directly.`,
+        content: system?.trim()
+          ? `${system.trim()}\n\n${noToolsRule}`
+          : `You are ${d.name} (${d.role}), a specialist remote agent assisting LocalMaxxer. ${noToolsRule} Answer concisely, accurately, and directly.`,
       },
       { role: 'user', content: prompt },
     ];
