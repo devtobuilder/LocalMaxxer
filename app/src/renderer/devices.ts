@@ -304,19 +304,24 @@ export function createDevicesSection(deps: DevicesUiDeps) {
     const out: Choice[] = [];
     const seen = new Set<string>();
     const installedLower = new Set<string>();
+    const isLmx = d.type === 'ssh' && d.ssh?.backend === 'lmx';
+    const turboCatalogModels = new Set(snap.catalog.filter((c) => c.turbo).map((c) => c.model));
     const addRemote = (m: RemoteModelInfo) => {
       if (seen.has(m.id)) return;
       seen.add(m.id);
       installedLower.add(m.id.toLowerCase());
       const parsed = formatRemoteModel(m.id);
-      const subParts = [m.sizeGb ? `${m.sizeGb} GB` : '', 'Installed on this device', m.turbo ? 'Turbo drafter ready' : ''].filter(Boolean);
+      const matchedCat = snap.catalog.find((c) => c.primaryFile.toLowerCase() === m.id.toLowerCase());
+      const hasTurbo = isLmx ? Boolean(matchedCat && turboCatalogModels.has(matchedCat.model)) : Boolean(m.turbo);
+      const label = matchedCat ? `${matchedCat.name} · ${matchedCat.label}` : (parsed.quant ? `${parsed.label} · ${parsed.quant}` : parsed.label);
+      const subParts = [m.sizeGb ? `${m.sizeGb} GB` : '', 'Installed on this device'].filter(Boolean);
       out.push({
         value: m.id,
-        label: parsed.label,
-        tag: parsed.quant ?? (m.turbo ? 'Turbo' : undefined),
+        label,
+        tag: hasTurbo ? 'Turbo' : undefined,
         sub: subParts.join(' · '),
-        pic: () => faceOf(parsed.maker, 22),
-        sees: m.vision,
+        pic: () => faceOf(matchedCat ? faceName(matchedCat.model) : parsed.maker, 22),
+        sees: matchedCat ? Boolean(matchedCat.vision) : m.vision,
       });
     };
 
@@ -333,7 +338,6 @@ export function createDevicesSection(deps: DevicesUiDeps) {
         if (seen.has(val)) return;
         seen.add(val);
         const gb = c.totalBytes / 1e9;
-        const isLmx = d.ssh?.backend === 'lmx';
         let fit = '';
         if (vramTotal > 0 && gb <= vramTotal - 0.5) fit = 'Fits in VRAM';
         else if (vramTotal > 0 && ramTotal > 0 && gb <= vramTotal + ramTotal - 1.5) fit = 'VRAM + RAM';
@@ -346,8 +350,8 @@ export function createDevicesSection(deps: DevicesUiDeps) {
         ].filter(Boolean);
         out.push({
           value: val,
-          label: c.name,
-          tag: c.label,
+          label: `${c.name} · ${c.label}`,
+          tag: isLmx && c.turbo ? 'Turbo' : undefined,
           sub: subParts.join(' · '),
           pic: () => faceOf(faceName(c.model), 22),
           sees: !!c.vision,
@@ -360,8 +364,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       const parsed = formatRemoteModel(d.selectedModel);
       out.unshift({
         value: d.selectedModel,
-        label: parsed.label,
-        tag: parsed.quant,
+        label: parsed.quant ? `${parsed.label} · ${parsed.quant}` : parsed.label,
         sub: d.availableModels.length ? 'Selected model' : 'Click Scan to verify installed models',
         pic: () => faceOf(parsed.maker, 22),
       });
