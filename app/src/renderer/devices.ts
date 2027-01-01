@@ -77,6 +77,21 @@ function fmtSpeed(bps: number): string {
 }
 
 function downloadBlock(dl: DeviceDownloadState, onCancel: () => void): HTMLElement {
+  const el = h('div', { class: 'mem-row dev-dl-box' },
+    h('div', { class: 'mem-top' },
+      h('span', { class: 'mem-label' }),
+      h('span', { class: 'mem-val' }),
+      h('span', { class: 'mem-of' }),
+      h('button', { class: 'btn btn-sm btn-ghost dev-dl-cancel', type: 'button', onclick: onCancel }, 'Cancel'),
+    ),
+    h('div', { class: 'mem-bar' }, h('div', { class: 'mem-fill' })),
+    h('div', { class: 'mem-note' }),
+  );
+  patchDownloadBlock(el, dl);
+  return el;
+}
+
+function patchDownloadBlock(el: HTMLElement, dl: DeviceDownloadState): void {
   const pct = dl.totalBytes > 0 ? Math.min(100, (100 * dl.doneBytes) / dl.totalBytes) : 0;
   const verb = dl.method === 'lan'
     ? 'Copying over LAN'
@@ -87,16 +102,28 @@ function downloadBlock(dl: DeviceDownloadState, onCancel: () => void): HTMLEleme
   const sub = dl.fileCount > 1
     ? `Part ${dl.fileIndex} of ${dl.fileCount} · ${dl.fileName}`
     : dl.fileName;
-  return h('div', { class: 'mem-row dev-dl-box' },
-    h('div', { class: 'mem-top' },
-      h('span', { class: 'mem-label' }, `${verb} · ${dl.label}`),
-      h('span', { class: 'mem-val' }, `${Math.round(pct)}%`),
-      h('span', { class: 'mem-of' }, `${sizeWord(dl.doneBytes)} of ${sizeWord(dl.totalBytes)}${speed ? ` · ${speed}` : ''}`),
-      h('button', { class: 'btn btn-sm btn-ghost dev-dl-cancel', type: 'button', onclick: onCancel }, 'Cancel'),
-    ),
-    h('div', { class: 'mem-bar' }, h('div', { class: 'mem-fill', style: { width: `${pct.toFixed(1)}%` } })),
-    h('div', { class: 'mem-note' }, sub),
-  );
+  const label = el.querySelector<HTMLElement>('.mem-label');
+  const val = el.querySelector<HTMLElement>('.mem-val');
+  const ofEl = el.querySelector<HTMLElement>('.mem-of');
+  const fill = el.querySelector<HTMLElement>('.mem-fill');
+  const note = el.querySelector<HTMLElement>('.mem-note');
+  if (label) label.textContent = `${verb} · ${dl.label}`;
+  if (val) val.textContent = `${Math.round(pct)}%`;
+  if (ofEl) ofEl.textContent = `${sizeWord(dl.doneBytes)} of ${sizeWord(dl.totalBytes)}${speed ? ` · ${speed}` : ''}`;
+  if (fill) fill.style.width = `${pct.toFixed(1)}%`;
+  if (note) note.textContent = sub;
+}
+
+function syncChildren(parent: HTMLElement, desired: HTMLElement[]): void {
+  const want = new Set(desired);
+  for (const child of Array.from(parent.children)) {
+    if (!want.has(child as HTMLElement)) child.remove();
+  }
+  for (let i = 0; i < desired.length; i += 1) {
+    const node = desired[i];
+    const cur = parent.children[i] as HTMLElement | undefined;
+    if (cur !== node) parent.insertBefore(node, cur ?? null);
+  }
 }
 
 export function createDevicesSection(deps: DevicesUiDeps) {
@@ -105,7 +132,16 @@ export function createDevicesSection(deps: DevicesUiDeps) {
   const activeDownloads = new Map<string, string>();
   let editing: (Partial<DeviceRecord> & { isNew?: boolean }) | null = null;
   let formType: 'ssh' | 'http' = 'ssh';
+  let formEl: HTMLElement | null = null;
+  let mainEl: HTMLElement | null = null;
+  let mainSig = '';
+  let emptyEl: HTMLElement | null = null;
+  const cardCache = new Map<string, { el: HTMLElement; sig: string; dlEl: HTMLElement | null }>();
   const root = h('div', { class: 'dev-wrap' });
+
+  const rebuildForm = () => {
+    formEl = editing ? renderForm() : null;
+  };
 
   const loadInitial = async () => {
     const s = await window.lmx.devicesState();
@@ -163,6 +199,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
         },
       };
     }
+    rebuildForm();
     render();
   }
 
@@ -220,6 +257,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       }
       snap = res.snapshot;
       editing = null;
+      rebuildForm();
       deps.toast(`Saved ${res.device?.name ?? 'device'}. Scanning…`);
       render();
       deps.onChange();
@@ -243,7 +281,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
             { value: 'http', label: 'HTTP Endpoint', sub: 'Any OpenAI-compatible server on your network' },
           ],
           formType,
-          (v) => { formType = v as 'ssh' | 'http'; d.type = formType; render(); },
+          (v) => { formType = v as 'ssh' | 'http'; d.type = formType; rebuildForm(); render(); },
           { cls: 'sel-plain', width: 280 },
         ),
       ),
@@ -272,7 +310,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
                   { value: 'lmx', label: 'LocalMaxxer Engine', sub: 'lmx-engine · NVMe MoE streaming + Turbo (DFlash2)' },
                 ],
                 ssh.backend === 'lmx' ? 'lmx' : 'llama',
-                (v) => { ssh.backend = v === 'lmx' ? 'lmx' : 'llama'; render(); },
+                (v) => { ssh.backend = v === 'lmx' ? 'lmx' : 'llama'; rebuildForm(); render(); },
                 { cls: 'sel-plain', width: 280 },
               ),
             ),
@@ -294,7 +332,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
             setRow('API key', 'Optional Bearer token for authenticated endpoints.', inp(httpCfg.apiKey ?? '', 'Leave blank for local LAN', (v) => { httpCfg.apiKey = v; }, 'password')),
           ]),
       setRow('', null, h('div', { class: 'row-acts' },
-        h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => { editing = null; render(); } }, 'Cancel'),
+        h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => { editing = null; rebuildForm(); render(); } }, 'Cancel'),
         h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => void save() }, icon('check', 14), 'Save device'),
       )),
     );
@@ -597,11 +635,37 @@ export function createDevicesSection(deps: DevicesUiDeps) {
     );
   }
 
-  function render() {
-    const local = deps.localSummary();
-    const readyCount = snap.devices.filter((d) => d.status === 'loaded' || d.status === 'busy').length;
+  function deviceCardSig(d: DeviceView, catSig: string): string {
+    return JSON.stringify({
+      id: d.id,
+      name: d.name,
+      hostLabel: d.hostLabel,
+      type: d.type,
+      role: d.role,
+      capabilities: d.capabilities,
+      gpu: d.gpu,
+      vramGb: d.vramGb,
+      ramGb: d.ramGb,
+      selectedModel: d.selectedModel,
+      ctxSize: d.ctxSize,
+      turbo: d.turbo,
+      ssh: d.ssh,
+      http: d.http,
+      status: d.status,
+      loadedModel: d.loadedModel,
+      availableModels: d.availableModels,
+      hardware: d.hardware,
+      activeTasks: d.activeTasks,
+      error: d.error,
+      busy: busyIds.has(d.id),
+      hasDl: Boolean(d.download),
+      dlKey: d.download?.key ?? null,
+      catSig: d.type === 'ssh' ? catSig : '',
+    });
+  }
 
-    const mainCard = h('div', { class: 'card set-card' },
+  function renderMainCard(local: ReturnType<DevicesUiDeps['localSummary']>, readyCount: number): HTMLElement {
+    return h('div', { class: 'card set-card' },
       setRow(
         'Multi-device agents',
         snap.enabled
@@ -674,24 +738,66 @@ export function createDevicesSection(deps: DevicesUiDeps) {
           ]
         : []),
     );
+  }
+
+  function render() {
+    const local = deps.localSummary();
+    const readyCount = snap.devices.filter((d) => d.status === 'loaded' || d.status === 'busy').length;
+    const nextMainSig = JSON.stringify({ enabled: snap.enabled, count: snap.devices.length, readyCount, hasDistragent: snap.hasDistragent, local });
+    if (!mainEl || nextMainSig !== mainSig) {
+      mainEl = renderMainCard(local, readyCount);
+      mainSig = nextMainSig;
+    }
 
     if (!snap.enabled) {
-      root.replaceChildren(mainCard);
+      cardCache.clear();
+      syncChildren(root, [mainEl]);
       return;
     }
 
-    const empty = snap.devices.length === 0 && !editing
-      ? h('div', { class: 'card set-card' },
-          h('div', { class: 'set-note' }, icon('info', 14), 'No remote devices added yet. Click “Add device” or “Import from Distragent” above to connect another GPU machine.'),
-        )
-      : null;
+    const catSig = (snap.catalog ?? []).map((c) => `${c.key}:${c.onMainPc ? 1 : 0}:${c.turbo ? 1 : 0}`).join('|');
+    const liveIds = new Set(snap.devices.map((d) => d.id));
+    for (const id of Array.from(cardCache.keys())) {
+      if (!liveIds.has(id)) cardCache.delete(id);
+    }
 
-    root.replaceChildren(
-      mainCard,
-      ...(editing ? [renderForm()!] : []),
-      ...(empty ? [empty] : []),
-      ...snap.devices.map(renderDeviceCard),
-    );
+    const cardEls: HTMLElement[] = [];
+    for (const d of snap.devices) {
+      const sig = deviceCardSig(d, catSig);
+      const cached = cardCache.get(d.id);
+      if (cached && cached.sig === sig) {
+        if (d.download && cached.dlEl) patchDownloadBlock(cached.dlEl, d.download);
+        cardEls.push(cached.el);
+      } else if (cached && cached.el.querySelector('.sel-menu:not(.hidden)')) {
+        // Keep an actively open dropdown on this card intact until the user finishes picking/closing it
+        if (d.download && cached.dlEl) patchDownloadBlock(cached.dlEl, d.download);
+        cardEls.push(cached.el);
+        const flush = () => setTimeout(() => render(), 0);
+        document.addEventListener('mouseup', flush, { once: true });
+        document.addEventListener('keyup', flush, { once: true });
+      } else {
+        const el = renderDeviceCard(d);
+        const dlEl = el.querySelector<HTMLElement>('.dev-dl-box');
+        cardCache.set(d.id, { el, sig, dlEl });
+        cardEls.push(el);
+      }
+    }
+
+    if (snap.devices.length === 0 && !editing) {
+      emptyEl ??= h('div', { class: 'card set-card' },
+        h('div', { class: 'set-note' }, icon('info', 14), 'No remote devices added yet. Click “Add device” or “Import from Distragent” above to connect another GPU machine.'),
+      );
+    } else {
+      emptyEl = null;
+    }
+
+    const desired: HTMLElement[] = [
+      mainEl,
+      ...(formEl ? [formEl] : []),
+      ...(emptyEl ? [emptyEl] : []),
+      ...cardEls,
+    ];
+    syncChildren(root, desired);
   }
 
   render();
