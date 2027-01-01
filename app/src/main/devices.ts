@@ -413,7 +413,7 @@ class LmxRemoteClient extends EventEmitter {
         turbo: opts.turbo,
         effort: 'low',
         max_tokens: opts.maxTokens,
-        think_limit: opts.thinkLimit ?? Math.min(1200, Math.max(512, Math.floor(opts.maxTokens * 0.4))),
+        think_limit: opts.thinkLimit ?? Math.min(2500, Math.max(1024, Math.floor(opts.maxTokens * 0.35))),
         messages: opts.messages,
       };
       if (opts.variant) payload.variant = opts.variant;
@@ -2601,7 +2601,7 @@ export class DeviceManager extends EventEmitter {
       { role: 'user', content: prompt },
     ];
 
-    const maxTok = maxTokens && maxTokens > 0 ? Math.min(maxTokens, 8192) : 4096;
+    const maxTok = maxTokens && maxTokens > 0 ? Math.min(maxTokens, 16384) : 8192;
     const useLmx = d.type === 'ssh' && d.ssh?.backend === 'lmx' && r.lmx?.alive && r.lmxModel;
 
     const body = JSON.stringify({
@@ -2656,7 +2656,7 @@ export class DeviceManager extends EventEmitter {
               context: d.ctxSize,
               turbo: d.turbo !== false,
               maxTokens: maxTok,
-              thinkLimit: Math.min(1200, Math.max(512, Math.floor(maxTok * 0.4))),
+              thinkLimit: Math.min(2500, Math.max(1024, Math.floor(maxTok * 0.35))),
               messages,
               onProgress: (read, total) => {
                 task.prefillRead = read;
