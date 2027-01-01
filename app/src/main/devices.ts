@@ -2508,14 +2508,16 @@ export class DeviceManager extends EventEmitter {
       return s === 'loaded' || s === 'busy';
     });
     if (!ready.length) return '';
-    return ready
-      .map((d) => {
-        const r = this.rt.get(d.id)!;
-        const caps = d.capabilities.length ? ` capabilities: ${d.capabilities.join(', ')}` : '';
-        const gpu = r.hardware.gpu || d.gpu;
-        return `- ${d.id} ("${d.name}"${gpu ? `, ${gpu}` : ''}, model: ${r.loadedModel ?? d.selectedModel}, role: ${d.role}${caps})`;
-      })
-      .join('\n');
+    const lines = ready.map((d) => {
+      const r = this.rt.get(d.id)!;
+      const caps = d.capabilities.length ? ` capabilities: ${d.capabilities.join(', ')}` : '';
+      const gpu = r.hardware.gpu || d.gpu;
+      return `- ${d.id} ("${d.name}"${gpu ? `, ${gpu}` : ''}, model: ${r.loadedModel ?? d.selectedModel}, role: ${d.role}${caps})`;
+    });
+    lines.push(
+      'Delegation rule: For small, quick, or single-step questions, answer directly on this PC without delegating. For multi-step, coding, debugging, review, research, analysis, or ongoing project work (including "continue" prompts), proactively split independent subtasks across all loaded remote devices in parallel using delegate(action="start", ...) without waiting to be asked—include self-contained context/code snippets in each prompt (remote agents cannot read your local files or chat history), keep working locally in parallel, then collect with delegate(action="wait", task="all").',
+    );
+    return lines.join('\n');
   }
 
   private findReadyDevice(query?: string): DeviceRecord | null {
