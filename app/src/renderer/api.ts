@@ -118,7 +118,7 @@ export interface LmxBridge {
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
   verifyBot(chat: string, folder: string, command: string): Promise<{ ok: boolean; output: string } | null>;
-  projectBrief(folder: string): Promise<{ file: string; text: string; truncated?: boolean }[]>;
+  projectBrief(folder: string, plan?: string): Promise<{ file: string; text: string; truncated?: boolean }[]>;
   stopVerification(chat: string): Promise<void>;
   restoreDelegateTasks(chat: string, tasks: unknown[]): Promise<void>;
   settleDelegateTasks(chat: string): Promise<DelegateTaskView[]>;

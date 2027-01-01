@@ -32,7 +32,7 @@ contextBridge.exposeInMainWorld('lmx', {
   showAgentBrowser: (): Promise<boolean> => ipcRenderer.invoke('lmx:showAgentBrowser'),
   keepAwake: (on: boolean): Promise<boolean> => ipcRenderer.invoke('lmx:keepAwake', on),
   verifyBot: (chat: string, folder: string, command: string) => ipcRenderer.invoke('lmx:verifyBot', chat, folder, command),
-  projectBrief: (folder: string) => ipcRenderer.invoke('lmx:projectBrief', folder),
+  projectBrief: (folder: string, plan?: string) => ipcRenderer.invoke('lmx:projectBrief', folder, plan),
   stopVerification: (chat: string) => ipcRenderer.invoke('lmx:stopVerification', chat),
   restoreDelegateTasks: (chat: string, tasks: unknown[]) => ipcRenderer.invoke('lmx:restoreDelegateTasks', chat, tasks),
   settleDelegateTasks: (chat: string) => ipcRenderer.invoke('lmx:settleDelegateTasks', chat),

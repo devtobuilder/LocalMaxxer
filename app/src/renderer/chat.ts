@@ -42,7 +42,7 @@ import { SkillUse, createSkills } from './skills.js';
 import { COMPACT_ASK, GO_ON, GO_ON_TOOLS, WRAP_UP, charsOf, lastPart, plainNotes, sound, summaryNote, digest, budget, type Pace } from './compact.js';
 import { createDevicesSection } from './devices.js';
 import type { DelegateTaskView, DevicesSnapshot } from './api.js';
-import { type Criterion, type Evidence, explicitPlanCriteria, MAX_RECOVERIES, parseCriteria, reviewCriteria, verificationDecision, verifiedScope } from './verified.js';
+import { type Criterion, type Evidence, explicitPlanCriteria, explicitPlanFile, MAX_RECOVERIES, parseCriteria, reviewCriteria, verificationDecision, verifiedScope } from './verified.js';
 
 interface Stats {
   tokens: number;
@@ -4208,12 +4208,16 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     const skill = botRun?.bot.skill;
+    const goal = project.goal || 'Complete the assigned bot job using the selected skill.';
+    const planFile = explicitPlanFile(goal);
     const ready = Promise.all([
-      chat.folder ? window.lmx.projectBrief(chat.folder) : Promise.resolve([]),
+      chat.folder ? window.lmx.projectBrief(chat.folder, planFile) : Promise.resolve([]),
       skill ? window.lmx.skillRaw(skill) : Promise.resolve(null),
     ]).then(async ([notes, guidance]) => {
       if (project.phase !== 'working') return [];
-      const goal = project.goal || 'Complete the assigned bot job using the selected skill.';
+      if (planFile && !notes.some((note) => note.file.toLowerCase() === planFile.toLowerCase())) {
+        throw new Error(`Could not read ${planFile} from the Bot's folder.`);
+      }
       const planned = explicitPlanCriteria(goal, notes);
       if (planned.length) return planned;
       const draft = await projectJudgment(chat, [
@@ -4221,7 +4225,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         'For requests to finish a project, cover the remaining deliverables and how to verify them. Do not invent a build system, command, technology, or new work.',
         'Use evidence=workspace for requirements about files, behavior, or project findings. Use evidence=answer only for deliverables that can be judged directly from the final answer itself.',
         'Return JSON only: {"items":[{"requirement":"specific observable result","evidence":"workspace"}]}. Return {"items":[]} if the goal and notes do not identify the required work.',
-      ].join('\n'), { goal, guidance: guidance?.slice(0, 1400), notes });
+      ].join('\n'), { goal, guidance: guidance?.slice(0, 1400), notes: notes.map((note) => ({ file: note.file, text: note.text.slice(0, 1500) })) });
       return parseCriteria(draft);
     });
     void ready.then(crew.mine((criteria: Criterion[]) => {
@@ -4232,8 +4236,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       }
       project.criteria = criteria;
       checkpointThen(chat, () => run(chat, opts));
-    })).catch(crew.mine(() => {
-      if (botRun?.chat === chat && project.phase === 'working') finishCheck(chat, 'The job is still open because the checklist review could not run.', 'error');
+    })).catch(crew.mine((error: unknown) => {
+      if (botRun?.chat === chat && project.phase === 'working') {
+        const reason = error instanceof Error ? error.message : 'The checklist review could not run.';
+        finishCheck(chat, `The job is still open. ${reason}`, 'error');
+      }
     }));
   }
 

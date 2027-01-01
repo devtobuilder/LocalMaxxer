@@ -1,9 +1,9 @@
 const assert = require('node:assert/strict');
-const { readFileSync, mkdtempSync, rmdirSync } = require('node:fs');
+const { readFileSync, mkdtempSync, rmdirSync, mkdirSync, rmSync, writeFileSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { runVerification } = require('../dist/main/verification.js');
+const { readProjectBrief, runVerification } = require('../dist/main/verification.js');
 const { DeviceManager } = require('../dist/main/devices.js');
 
 test('the verifier retains bounded output and respects failure, timeout, and cancellation', async () => {
@@ -59,6 +59,33 @@ test('saved delegate results can be collected after restart in their own chat', 
     assert.doesNotMatch(other.text, /Recovered result/);
   } finally {
     rmdirSync(profile);
+  }
+});
+
+test('a named runtime plan supplies the checklist in place of the default analysis plan', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'lmx-named-plan-'));
+  try {
+    const project = path.join(dir, 'project');
+    mkdirSync(path.join(project, 'docs'), { recursive: true });
+    writeFileSync(path.join(project, 'plan.md'), '## Open\n1. Resolve the analysis questions.');
+    writeFileSync(path.join(project, 'docs', 'runtime-plan.md'), '# Runtime\n' + 'Context. '.repeat(240) + '\n## Open\n1. Run the synthetic Rust fixture.\n2. Verify controls and save recovery.\n\n## Notes\nFurther details.');
+    writeFileSync(path.join(dir, 'outside.md'), '## Open\n1. Outside the project.');
+    const code = readFileSync(path.join(__dirname, '../ui/js/verified.js'), 'utf8');
+    const { explicitPlanFile, explicitPlanCriteria } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'));
+    const goal = 'Build the runtime. Follow `docs/runtime-plan.md` and record the results.';
+    const name = explicitPlanFile(goal);
+    assert.equal(name, 'docs/runtime-plan.md');
+    const notes = await readProjectBrief(project, name);
+    assert.equal(notes[0].file, name);
+    assert.deepEqual(explicitPlanCriteria(goal, notes).map(({ requirement }) => requirement), [
+      'Run the synthetic Rust fixture.',
+      'Verify controls and save recovery.',
+    ]);
+    assert.equal(explicitPlanFile('Follow rust-runtime-plan.md and create runtime/.'), 'rust-runtime-plan.md');
+    assert.deepEqual(explicitPlanCriteria('Follow missing-plan.md.', notes), []);
+    assert.ok(!(await readProjectBrief(project, '../outside.md')).some((note) => note.text.includes('Outside the project')));
+  } finally {
+    rmSync(dir, { recursive: true });
   }
 });
 

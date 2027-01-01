@@ -29,9 +29,15 @@ function resultObject(text: string): Record<string, unknown> | null {
   }
 }
 
+export function explicitPlanFile(goal: string): string | undefined {
+  const match = /\b(?:follow|work (?:from|through)|(?:open|remaining|unfinished|pending)\s+(?:items|tasks|work)(?:\s+\w+){0,3}\s+(?:in|from))\s+(?:`([^`\r\n]+\.md)`|"([^"\r\n]+\.md)"|([\w./\\-]+\.md))(?=$|[\s.,;:)])/i.exec(goal);
+  return (match?.[1] ?? match?.[2] ?? match?.[3])?.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
 export function explicitPlanCriteria(goal: string, notes: { file: string; text: string; truncated?: boolean }[]): Criterion[] {
-  if (!/\b(?:open|remaining|unfinished|pending)\s+(?:items|tasks|work)(?:\s+\w+){0,3}\s+(?:in|from)\s+`?plan\.md\b/i.test(goal)) return [];
-  const plan = notes.find((note) => note.file.toLowerCase() === 'plan.md');
+  const name = explicitPlanFile(goal);
+  if (!name) return [];
+  const plan = notes.find((note) => note.file.toLowerCase() === name.toLowerCase());
   if (!plan) return [];
   const lines = plan.text.split(/\r?\n/);
   const header = (line: string) => /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line.trim());
