@@ -277,6 +277,8 @@ export interface DelegateTaskView {
   prompt: string;
   thinking: string;
   output: string;
+  prefillRead?: number;
+  prefillTotal?: number;
   status: 'running' | 'done' | 'error';
   startedAt: number;
   finishedAt?: number;

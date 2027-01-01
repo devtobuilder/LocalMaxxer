@@ -410,7 +410,10 @@ function applySubAgentState(el: HTMLElement, s: Step, task: DelegateTaskView | n
     if (running) {
       if (task?.output) phase = 'Writing…';
       else if (task?.thinking) phase = 'Thinking…';
-      else phase = 'Working…';
+      else if (task?.prefillTotal) {
+        const pct = Math.min(99, Math.round((100 * (task.prefillRead ?? 0)) / Math.max(1, task.prefillTotal)));
+        phase = `Reading ${pct}%`;
+      } else phase = 'Working…';
     } else if (status === 'error') {
       phase = 'Stopped';
     }
@@ -483,8 +486,11 @@ function applySubAgentState(el: HTMLElement, s: Step, task: DelegateTaskView | n
   }
 
   const outEl = el.querySelector<HTMLElement>('.sa-out');
+  const prefillNote = task?.prefillTotal
+    ? `Reading prompt (${task.prefillRead ?? 0} / ${task.prefillTotal} tokens)…`
+    : 'Starting remote agent…';
   const outText = task
-    ? (task.output || (task.status === 'error' ? (task.error || 'Sub-agent stopped.') : (task.thinking ? '' : 'Starting remote agent…')))
+    ? (task.output || (task.status === 'error' ? (task.error || 'Sub-agent stopped.') : (task.thinking ? '' : prefillNote)))
     : (s.detail && !/^Started background task\b/i.test(s.detail) ? s.detail : (s.status === 'prep' ? 'Preparing subtask…' : 'Completed in an earlier session.'));
   if (outEl) {
     outEl.classList.toggle('hidden', !outText);

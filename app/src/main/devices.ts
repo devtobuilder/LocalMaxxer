@@ -121,6 +121,8 @@ export interface DelegateTaskView {
   prompt: string;
   thinking: string;
   output: string;
+  prefillRead?: number;
+  prefillTotal?: number;
   status: 'running' | 'done' | 'error';
   startedAt: number;
   finishedAt?: number;
@@ -184,6 +186,7 @@ class LmxRemoteClient extends EventEmitter {
   private child: ChildProcess | null = null;
   private buf: Buffer = Buffer.alloc(0);
   private stderrBuf = '';
+  private logFile: string | null = null;
   private closed = false;
   private nextReq = 1;
 
@@ -195,7 +198,11 @@ class LmxRemoteClient extends EventEmitter {
     return this.stderrBuf.trim().slice(-400);
   }
 
-  async start(ssh: SshDeviceConfig, target: string): Promise<void> {
+  async start(ssh: SshDeviceConfig, target: string, logFile?: string): Promise<void> {
+    this.logFile = logFile ?? null;
+    if (this.logFile) {
+      try { fs.writeFileSync(this.logFile, ''); } catch {}
+    }
     const modelDir = ssh.remoteModelDir || '$HOME/.local/share/ai-workbench/models';
     const bin = ssh.remoteLmxBin?.trim() || DEFAULT_LMX_BIN;
     const cmd = [
@@ -232,7 +239,11 @@ class LmxRemoteClient extends EventEmitter {
       }
     });
     child.stderr?.on('data', (d: Buffer) => {
-      this.stderrBuf = (this.stderrBuf + d.toString('utf8')).slice(-2000);
+      const s = d.toString('utf8');
+      this.stderrBuf = (this.stderrBuf + s).slice(-2000);
+      if (this.logFile) {
+        try { fs.appendFileSync(this.logFile, s); } catch {}
+      }
     });
     child.stdin?.on('error', () => {});
     child.on('exit', (code) => {
@@ -322,11 +333,13 @@ class LmxRemoteClient extends EventEmitter {
       context: number;
       turbo: boolean;
       maxTokens: number;
+      thinkLimit?: number;
       messages: Array<{ role: string; content: string }>;
       onDelta?: (d: { think: boolean; text: string; count?: number; redo?: boolean }) => void;
+      onProgress?: (read: number, total: number) => void;
     },
     signal?: AbortSignal,
-    timeoutMs = 240_000,
+    timeoutMs = 300_000,
   ): Promise<{ text: string; thinking: string; tokS?: number }> {
     const id = `g${this.nextReq++}`;
     return new Promise((resolve, reject) => {
@@ -350,7 +363,15 @@ class LmxRemoteClient extends EventEmitter {
       const onMsg = (m: Record<string, unknown>) => {
         if (!m || typeof m !== 'object' || m.id !== id) return;
         const t = String(m.type ?? '');
-        if (t === 'tokens') {
+        if (t === 'gen_start') {
+          const total = Number(m.prompt_tokens) || 0;
+          const read = Number(m.prefilled_tokens) || 0;
+          if (total > 0) opts.onProgress?.(read, total);
+        } else if (t === 'gen_progress') {
+          const read = Number(m.read) || 0;
+          const total = Number(m.total) || 0;
+          if (total > 0) opts.onProgress?.(read, total);
+        } else if (t === 'tokens') {
           const chunk = typeof m.text === 'string' ? m.text : '';
           const cnt = typeof m.count === 'number' && m.count > 0 ? m.count : (chunk ? 1 : 0);
           if (m.redo) {
@@ -392,6 +413,7 @@ class LmxRemoteClient extends EventEmitter {
         turbo: opts.turbo,
         effort: 'low',
         max_tokens: opts.maxTokens,
+        think_limit: opts.thinkLimit ?? Math.min(1200, Math.max(512, Math.floor(opts.maxTokens * 0.4))),
         messages: opts.messages,
       };
       if (opts.variant) payload.variant = opts.variant;
@@ -939,6 +961,8 @@ export class DeviceManager extends EventEmitter {
       prompt: t.prompt,
       thinking: t.thinking,
       output: t.output,
+      prefillRead: t.prefillRead,
+      prefillTotal: t.prefillTotal,
       status: t.status,
       startedAt: t.startedAt,
       finishedAt: t.finishedAt,
@@ -2411,7 +2435,8 @@ export class DeviceManager extends EventEmitter {
     });
 
     try {
-      await client.start(ssh, target);
+      const logFile = path.join(path.dirname(this.file), `device-${slugify(d.id)}.log`);
+      await client.start(ssh, target, logFile);
       const loadReq: Record<string, unknown> = {
         type: 'load',
         model: lmxModel,
@@ -2576,7 +2601,7 @@ export class DeviceManager extends EventEmitter {
       { role: 'user', content: prompt },
     ];
 
-    const maxTok = maxTokens && maxTokens > 0 ? Math.min(maxTokens, 8192) : 2048;
+    const maxTok = maxTokens && maxTokens > 0 ? Math.min(maxTokens, 8192) : 4096;
     const useLmx = d.type === 'ssh' && d.ssh?.backend === 'lmx' && r.lmx?.alive && r.lmxModel;
 
     const body = JSON.stringify({
@@ -2631,8 +2656,16 @@ export class DeviceManager extends EventEmitter {
               context: d.ctxSize,
               turbo: d.turbo !== false,
               maxTokens: maxTok,
+              thinkLimit: Math.min(1200, Math.max(512, Math.floor(maxTok * 0.4))),
               messages,
+              onProgress: (read, total) => {
+                task.prefillRead = read;
+                task.prefillTotal = total;
+                pushDelta(0);
+              },
               onDelta: (delta) => {
+                task.prefillRead = undefined;
+                task.prefillTotal = undefined;
                 if (delta.redo) task.output = delta.text;
                 else if (delta.think) task.thinking += delta.text;
                 else task.output += delta.text;
@@ -2640,7 +2673,7 @@ export class DeviceManager extends EventEmitter {
               },
             },
             abort.signal,
-            240_000,
+            300_000,
           );
           task.output = out.text;
           task.thinking = out.thinking;
