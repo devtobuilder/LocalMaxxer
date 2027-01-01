@@ -41,7 +41,8 @@ import * as store from './store.js';
 import { SkillUse, createSkills } from './skills.js';
 import { COMPACT_ASK, GO_ON, GO_ON_TOOLS, WRAP_UP, charsOf, lastPart, plainNotes, sound, summaryNote, digest, budget, type Pace } from './compact.js';
 import { createDevicesSection } from './devices.js';
-import type { DevicesSnapshot } from './api.js';
+import type { DelegateTaskView, DevicesSnapshot } from './api.js';
+import { MAX_RECOVERIES, verificationDecision, verifiedScope } from './verified.js';
 
 interface Stats {
   tokens: number;
@@ -140,6 +141,15 @@ interface Chat {
   vsound?: string;
   vlen?: string;
   voice?: string;
+  verified?: {
+    command: string;
+    goal?: string;
+    scope?: string;
+    phase: 'working' | 'checking' | 'done' | 'blocked' | 'stopped' | 'continued';
+    repairs: number;
+    recoveries: number;
+    tasks: DelegateTaskView[];
+  };
 }
 
 const VIDEO_LENGTHS: { id: string; label: string; note: string }[] = [
@@ -974,7 +984,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return fresh;
     }
     const again = JSON.stringify([live.schedule, live.enabled]) !== JSON.stringify([b.schedule, b.enabled]);
-    Object.assign(live, { name: b.name, label: b.label, look: b.look, prompt: b.prompt, skill: b.skill, skillName: b.skillName, schedule: b.schedule, enabled: b.enabled, model: b.model, context: b.context, thinking: b.thinking, folder: b.folder, alert: b.alert }, again ? { since: now, count: 0 } : {});
+    Object.assign(live, { name: b.name, label: b.label, look: b.look, prompt: b.prompt, skill: b.skill, skillName: b.skillName, schedule: b.schedule, enabled: b.enabled, model: b.model, context: b.context, thinking: b.thinking, folder: b.folder, alert: b.alert, verify: b.verify }, again ? { since: now, count: 0 } : {});
     for (const c of chats) if (c.jobId === live.id) c.title = live.name;
     saveJobs();
     return live;
@@ -2058,7 +2068,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       } else if (isSubAgentStep(s)) {
         flush();
         const tid = delegateTaskId(s);
-        const task = tid ? (devicesUi?.snapshot().tasks.find((t) => t.id === tid) ?? null) : null;
+        const findTask = (id: string) => devicesUi?.snapshot().tasks.find((t) => t.id === id)
+          ?? (current?.verified ? chats.find((c) => c.verified && c.verified.phase !== 'continued' && verifiedScope(c) === verifiedScope(current!))?.verified?.tasks.find((t) => t.id === id) : null)
+          ?? null;
+        const task = tid ? findTask(tid) : null;
         const stopSub = (id: string) => { void window.lmx.devicesStopTask(id); };
         want.push({
           key: `sa${i}`,
@@ -2066,7 +2079,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           make: () => subAgentCard(s, task, stopSub),
           patch: (el) => {
             const liveTid = delegateTaskId(s);
-            const liveTask = liveTid ? (devicesUi?.snapshot().tasks.find((t) => t.id === liveTid) ?? null) : null;
+            const liveTask = liveTid ? findTask(liveTid) : null;
             return patchSubAgentCard(el, s, liveTask, stopSub);
           },
         });
@@ -2198,8 +2211,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   });
   const stopRemoteTask = (id: string) => { void window.lmx.devicesStopTask(id); };
   on((m) => {
+    if (m.type === 'delegate_checkpoint' && rememberDelegateTasks([m.task])) void store.flushNow().catch(() => false);
     if (m.type === 'devices_state') {
       const snap = m as unknown as DevicesSnapshot;
+      rememberDelegateTasks(snap.tasks ?? []);
       devicesUi?.update(snap);
       patchSubAgentCards(chatView, snap.tasks ?? [], stopRemoteTask);
       renderControls();
@@ -3259,7 +3274,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (opts.note && !usePc) messages.unshift({ role: 'system', content: opts.note });
     const used = chat.messages.some((x) => x.steps?.some((s) => s.t === 'tool' && s.name));
     return {
-      type: 'generate', id, chat: chat.id, messages, effort: opts.thinking !== undefined ? (opts.thinking ? 'high' : 'off') : effort, model: m.id, context: roomFor(chat, m), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
+      type: 'generate', id, chat: chat.id, delegateScope: chat.verified ? verifiedScope(chat) : undefined, messages, effort: opts.thinking !== undefined ? (opts.thinking ? 'high' : 'off') : effort, model: m.id, context: roomFor(chat, m), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
       think_limit: THINK[thinkLimit()], plain: !useTools, ...(opts.wrap ? { summary: true, max_tokens: 500 } : {}),
       agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true, quiet: !!chat.jobId } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: (opts.perm ?? permMode) === 'bypass', research: RESEARCH[research()], video: !!chat.video, bot: botRun?.chat === chat, browser: chat.jobId, skills: opts.skill?.dirs ?? [], used } : undefined,
     };
@@ -3275,12 +3290,16 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function run(chat: Chat, opts: RunOpts = {}) {
     const bot = chat.jobId ? jobs.find((b) => b.id === chat.jobId) : undefined;
-    if (bot) opts = { thinking: bot.thinking, perm: 'bypass', tools: true, model: botModel(bot)?.id, ...opts };
+    if (bot) opts = { thinking: bot.thinking, perm: chat.verified ? bot.perm : 'bypass', tools: true, model: botModel(bot)?.id, ...opts };
     if (bot && opts.note === undefined) {
       const own = botRun?.chat === chat;
       const baton = own && cycleRun?.baton ? cycleRun.baton : undefined;
       void (bot.skill ? window.lmx.skillRaw(bot.skill) : Promise.resolve(null)).then(crew.mine((skill: string | null) => {
-        if (!active && (!own || botRun?.chat === chat)) run(chat, { ...opts, note: botNote(bot, skill, baton) });
+        if (!active && (!own || botRun?.chat === chat)) {
+          const check = chat.verified ? '\n\nThe app runs a saved verification command after your report. Keep the original goals open until there is evidence for them and report blockers accurately.' : '';
+          const job = chat.verified ? { ...bot, prompt: chat.verified.goal ?? bot.prompt, folder: chat.folder, last: undefined } : bot;
+          run(chat, { ...opts, note: botNote(job, skill, baton) + check });
+        }
       }));
       return;
     }
@@ -3339,7 +3358,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     renderControls();
     const name = !chat.named && !chat.jobId && !opts.hops && chat.messages.filter((x) => x.role === 'user').length === 1;
     if (name) naming.set(id, chat);
-    whenFree(crew.mine(() => send({ ...requestFor(chat, m, id, historyFor(chat, chat.messages.indexOf(reply)), opts), fold: !usePc, ...(name ? { name } : {}) })), id);
+    const rejected = crew.mine(() => {
+      if (!chat.verified || active?.id !== id) return;
+      handleMsg({ type: 'error', id, message: 'The engine could not start the saved job.' });
+    });
+    whenFree(crew.mine(() => {
+      void send({ ...requestFor(chat, m, id, historyFor(chat, chat.messages.indexOf(reply)), opts), fold: !usePc, ...(name ? { name } : {}) })
+        .then((ok) => { if (!ok) rejected(); }, rejected);
+    }), id);
   }
 
   function goOn(chat: Chat, msg: Msg, opts: RunOpts): boolean {
@@ -3349,7 +3375,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (opts.wrap) return false;
     const did = msg.text.trim().length > 200 || (msg.steps ?? []).some((s) => s.t === 'tool' && s.name);
     const moved = msg.text.trim().length > 200 || (msg.steps ?? []).some((s) => s.t === 'tool' && s.status === 'done' && s.kind !== 'read' && s.kind !== 'skill');
-    if (did && hops < 12) return compact(chat, hops && !moved ? 'wrap up' : 'go on', { ...opts, hops });
+    if (did && hops < 12) return compact(chat, hops && !moved && !chat.verified ? 'wrap up' : 'go on', { ...opts, hops });
     if (hops || chat.messages.length < 3) {
       if (!msg.text.trim() && !msg.steps?.length) msg.text = `⚠ This does not fit in a context of ${ctxLabel(roomFor(chat, m))} tokens. Pick a longer context under the message box, or send less at once.`;
       return false;
@@ -3915,12 +3941,22 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       toast('Download a model in Settings first.');
       return false;
     }
+    const saved = chats.find((c) => c.jobId === b.id && c.verified?.command === b.verify?.trim() && c.verified?.phase === 'blocked');
+    if (saved) {
+      saved.verified!.repairs = saved.verified!.recoveries = 0;
+      saved.verified!.phase = 'working';
+      return resumeVerifiedJob(b, saved);
+    }
     remember();
     return crew.fresh(() => runJob(b));
   }
 
   function startCycle(c: Cycle): boolean {
     c.steps = c.steps.filter((s) => jobs.some((b) => b.id === s.bot));
+    if (c.steps.some((s) => jobs.find((b) => b.id === s.bot)?.verify)) {
+      toast('Run bots with a completion check individually.');
+      return false;
+    }
     if (!c.steps.length) {
       toast('Put at least one bot in this cycle.');
       return false;
@@ -3984,6 +4020,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (x) {
       crew.within(x, () => {
         endCycle('stopped');
+        if (botRun?.chat.verified) {
+          botRun.chat.verified.phase = 'stopped';
+          persist();
+          void store.flushNow().catch(() => false);
+        }
+        for (const task of botRun?.chat.verified?.tasks ?? []) {
+          if (task.status === 'running') void window.lmx.devicesStopTask(task.id);
+        }
         if (active) stop();
         else if (botRun) jobFinished(botRun.chat, { role: 'assistant', text: '' }, 'stopped');
       });
@@ -4021,11 +4065,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     const m = botModel(j);
     if (!m) return false;
+    const command = kind === 'agent' ? j.verify?.trim() : undefined;
+    const folder = j.folder ?? draftFolder ?? undefined;
+    if (command && (!folder || m.tools === false)) {
+      toast('Completion checks need a bot folder and a model with tools.');
+      return false;
+    }
     const watching = view === 'chat' && current?.jobId === j.id;
-    wipeBot(j);
+    if (!command) wipeBot(j);
     const stamp = new Date(now).toLocaleString(undefined, { weekday: 'long', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' });
     const ask = kind === 'video' ? j.prompt : `Do your job now. It is ${stamp}.`;
     const chat: Chat = { id: newId('c'), title: j.name, named: true, created: now, updated: now, model: m.id, ctx: j.context, pc: false, messages: [{ role: 'user', text: ask }], folder: kind === 'video' ? undefined : j.folder ?? draftFolder ?? undefined, jobId: j.id, tools: true, video: kind === 'video' || undefined, ...(kind === 'video' ? { vfmt: j.vfmt ?? 'tiktok', vlen: j.vlen ?? '5', vsound: j.vsound ?? 'on', voice: j.voice ?? 'off' } : {}) };
+    if (command) chat.verified = { command, goal: j.prompt, scope: chat.id, phase: 'working', repairs: 0, recoveries: 0, tasks: [] };
     j.lastRun = now;
     j.count += 1;
     j.runs = [];
@@ -4036,7 +4087,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (watching) current = chat;
       persist();
       void window.lmx.keepAwake(true);
-      run(chat, { thinking: j.thinking, perm: kind === 'video' ? 'bypass' : j.perm, tools: true, model: m.id });
+      const opts = { thinking: j.thinking, perm: kind === 'video' ? 'bypass' as const : j.perm, tools: true, model: m.id };
+      if (chat.verified) checkpointThen(chat, () => {
+        void window.lmx.restoreDelegateTasks(verifiedScope(chat), []).then(crew.mine(() => {
+          if (botRun?.chat === chat) run(chat, opts);
+        })).catch(crew.mine(() => {
+          if (botRun?.chat === chat) finishCheck(chat, 'Could not initialize the delegated task checkpoint.', 'error');
+        }));
+      });
+      else run(chat, opts);
       renderChatList();
       if (view === 'job') renderJobView();
     };
@@ -4059,8 +4118,109 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return true;
   }
 
+  function rememberDelegateTasks(tasks: DelegateTaskView[]) {
+    let changed = false;
+    for (const task of tasks) {
+      const project = chats.find((c) => c.verified && c.verified.phase !== 'continued' && verifiedScope(c) === task.chatId)?.verified;
+      if (!project) continue;
+      const prev = project.tasks.findIndex((x) => x.id === task.id);
+      if (prev >= 0 && project.tasks[prev].status === task.status) continue;
+      const saved = { ...task, thinking: '' };
+      if (prev < 0) project.tasks.push(saved);
+      else project.tasks[prev] = saved;
+      changed = true;
+    }
+    if (changed) persist();
+    return changed;
+  }
+
+  function checkpointThen(chat: Chat, next: () => void) {
+    persist();
+    void store.flushNow().catch(() => false).then(crew.mine((saved: boolean) => {
+      if (botRun?.chat !== chat) return;
+      if (saved) next();
+      else finishCheck(chat, 'The job checkpoint could not be saved.', 'error');
+    }));
+  }
+
+  function resumeVerifiedJob(bot: Bot, chat: Chat): boolean {
+    if (busyBot(bot.id) || !botModel(bot) || !canStart()) return false;
+    const project = chat.verified!;
+    remember();
+    return crew.fresh(() => {
+      botRun = { bot, chat };
+      void window.lmx.keepAwake(true);
+      if (project.recoveries >= MAX_RECOVERIES) {
+        finishCheck(chat, 'The job is still open after three interrupted runs.', 'error');
+        return true;
+      }
+      project.recoveries += 1;
+      checkpointThen(chat, () => {
+        void window.lmx.restoreDelegateTasks(verifiedScope(chat), project.tasks).then(crew.mine(() => {
+          if (botRun?.chat !== chat) return;
+          if (project.phase === 'checking') verifyJob(chat);
+          else {
+            const ids = project.tasks.map((t) => t.id).join(',');
+            chat.messages.push({ role: 'user', auto: true, text: `Resume the saved job. Inspect the workspace to establish what survived before repeating work.${ids ? ` Check the saved delegate results by ID: ${ids}.` : ''} Complete the remaining work and let the configured verification run.` });
+            checkpointThen(chat, () => run(chat, { model: chat.model, perm: bot.perm }));
+          }
+        })).catch(crew.mine(() => {
+          if (botRun?.chat === chat) finishCheck(chat, 'The saved remote tasks could not be restored.', 'error');
+        }));
+      });
+      return true;
+    });
+  }
+
+  function finishCheck(chat: Chat, text: string, status: 'done' | 'error') {
+    const msg: Msg = { role: 'assistant', text };
+    chat.verified!.phase = status === 'done' ? 'done' : 'blocked';
+    chat.messages.push(msg);
+    persist();
+    void store.flushNow().catch(() => false).then(crew.mine((saved: boolean) => {
+      if (botRun?.chat !== chat) return;
+      if (!saved) {
+        chat.verified!.phase = 'blocked';
+        msg.text = 'The verification result could not be saved.';
+      }
+      jobFinished(chat, msg, saved ? status : 'error');
+      if (current === chat) renderTranscript();
+    }));
+  }
+
+  function verifyJob(chat: Chat) {
+    const project = chat.verified!;
+    project.phase = 'checking';
+    checkpointThen(chat, () => {
+      const receive = crew.mine((result: { ok: boolean; output: string }, tasks: DelegateTaskView[]) => {
+        if (botRun?.chat !== chat || project.phase !== 'checking') return;
+        rememberDelegateTasks(tasks);
+        const { next, failures } = verificationDecision(project.tasks, result.ok, project.repairs);
+        if (next === 'waiting') {
+          finishCheck(chat, 'Verification paused because a delegated task is still running. Check its result before continuing.', 'error');
+          return;
+        }
+        if (next === 'done') {
+          finishCheck(chat, result.output, 'done');
+        } else if (next === 'blocked') {
+          finishCheck(chat, `The job is still open after three repair attempts.\n\n${result.output}${failures.length ? `\n\nUnresolved worker failures: ${failures.map((t) => t.id).join(', ')}.` : ''}`, 'error');
+        } else {
+          project.repairs += 1;
+          project.phase = 'working';
+          const failed = failures.map((t) => `${t.id} (${t.deviceName}): ${t.error ?? 'failed'}`).join('\n');
+          chat.messages.push({ role: 'user', auto: true, text: `The job is still open. Inspect the current workspace and continue the original job. A passing check is required.\n\n${failed ? `Replace failed delegated checks using delegate(action="start", task="<failed ID>", device="auto", prompt="...") and collect the replacement results:\n${failed}\n\n` : ''}Verifier output:\n${result.output}` });
+          checkpointThen(chat, () => run(chat, { model: chat.model }));
+        }
+      });
+      void window.lmx.settleDelegateTasks(verifiedScope(chat)).then(async (tasks) => {
+        if (project.phase !== 'checking' || tasks.some((t) => t.status === 'running')) return receive({ ok: false, output: 'Waiting for delegated results.' }, tasks);
+        const result = await window.lmx.verifyBot(chat.id, chat.folder!, project.command);
+        receive(result ?? { ok: false, output: 'Could not start the saved verification command.' }, tasks);
+      }).catch(() => receive({ ok: false, output: 'The verification service is unavailable.' }, []));
+    });
+  }
+
   function jobFinished(chat: Chat, msg: Msg, status: 'done' | 'error' | 'stopped') {
-    if (!answering()) void window.lmx.keepAwake(false);
     const open = asking.find((a) => a.chat === chat);
     if (!botRun && open && status !== 'stopped') {
       const bot = jobs.find((x) => x.id === chat.jobId);
@@ -4072,6 +4232,22 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     const mine = botRun?.chat === chat;
     if (!mine) return;
+    if (chat.verified?.phase === 'stopped') status = 'stopped';
+    const list = msg.steps ?? [];
+    const tail = list.slice(list.map((s) => s.t).lastIndexOf('tool') + 1).filter((s) => s.t === 'text' && s.text?.trim());
+    const said = (tail.length ? tail[tail.length - 1].text! : msg.text).trim();
+    const asks = status === 'done' && chat.verified?.phase !== 'done' ? questionIn(said) : null;
+    if (chat.verified) {
+      if (status === 'done' && chat.verified.phase !== 'done' && !msg.cutoff && !asks) {
+        verifyJob(chat);
+        return;
+      }
+      if (status === 'stopped') void window.lmx.stopVerification(chat.id);
+      if (chat.verified.phase !== 'done') chat.verified.phase = status === 'stopped' ? 'stopped' : 'blocked';
+      if (msg.cutoff) status = 'error';
+      persist();
+    }
+    if (!answering()) void window.lmx.keepAwake(false);
     botRun = null;
     const j = jobs.find((x) => x.id === chat.jobId);
     if (!j) {
@@ -4079,10 +4255,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       offload();
       return;
     }
-    const list = msg.steps ?? [];
-    const tail = list.slice(list.map((s) => s.t).lastIndexOf('tool') + 1).filter((s) => s.t === 'text' && s.text?.trim());
-    const said = (tail.length ? tail[tail.length - 1].text! : msg.text).trim();
-    const asks = status === 'done' ? questionIn(said) : null;
     j.lastEnd = Date.now();
     j.lastStatus = asks ? 'ask' : status;
     if (status === 'done' && !asks && said) j.last = said.slice(0, 4000);
@@ -4227,12 +4399,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     ruled = now;
     if (canStart() && !inUse()) {
+      const pending = chats.find((chat) => chat.verified && (chat.verified.phase === 'working' || chat.verified.phase === 'checking') && jobs.some((b) => b.id === chat.jobId && b.enabled && !busyBot(b.id) && !ruled.has(b.id)));
+      const pendingBot = pending && jobs.find((b) => b.id === pending.jobId);
+      if (pending && pendingBot && resumeVerifiedJob(pendingBot, pending)) return;
       const now = Date.now();
       const due = (x: Bot | Cycle) => {
         const n = nextRun({ ...x, prompt: 'x' } as unknown as Bot, false, now);
         return n !== null && n <= now;
       };
-      for (const c of cycles) if (c.steps.length > 0 && due(c) && canStart() && !crew.find((s) => s.cycleRun?.cycle.id === c.id)) startCycle(c);
+      for (const c of cycles) if (c.steps.length > 0 && !c.steps.some((s) => jobs.find((b) => b.id === s.bot)?.verify) && due(c) && canStart() && !crew.find((s) => s.cycleRun?.cycle.id === c.id)) startCycle(c);
       for (const b of jobs) {
         if (!(b.prompt.trim() || b.skill) || ruled.has(b.id) || !due(b) || !canStart() || busyBot(b.id) || !botModel(b)) continue;
         remember();
@@ -4315,6 +4490,31 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     chat.ctxUsed = TOOL_ROOM + Math.round(charsOf(historyFor(chat)) * f.rate);
     persist();
     const next = { ...f.opts, hops: (f.opts.hops ?? 0) + 1 };
+    if (cutOff && chat.verified?.phase === 'working' && botRun?.chat === chat) {
+      const now = Date.now();
+      const project = chat.verified;
+      const scope = verifiedScope(chat);
+      const successor: Chat = {
+        ...chat,
+        id: newId('c'),
+        created: now,
+        updated: now,
+        messages: [{ role: 'user', text: GO_ON_TOOLS, auto: true }, ...chat.messages.slice(f.upTo)],
+        summaryUpTo: 0,
+        verified: { ...project, scope },
+      };
+      const ids = project.tasks.map((t) => t.id);
+      if (ids.length) successor.messages[0].text += `\nThe job has saved delegated tasks. Use delegate(action="status") to review them or collect specific task IDs: ${ids.slice(-16).join(', ')}.`;
+      chat.verified = { ...project, scope, phase: 'continued', tasks: [] };
+      chat.messages.push({ role: 'assistant', text: 'This job reached its context limit and continued in a fresh chat.' });
+      chats.unshift(successor);
+      botRun.chat = successor;
+      if (current === chat) current = successor;
+      successor.ctxUsed = TOOL_ROOM + Math.round(charsOf(historyFor(successor)) * f.rate);
+      checkpointThen(successor, () => run(successor, next));
+      renderAll();
+      return;
+    }
     if (f.then === 'answer') run(chat, next);
     else if (f.then || cutOff) {
       const wrap = f.then === 'wrap up';

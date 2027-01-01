@@ -2,6 +2,7 @@ import { Job, Schedule } from './jobs.js';
 import { Look, PLAIN, asLook } from './botface.js';
 
 export interface Bot extends Job {
+  verify?: string;
   label?: string;
   look: Look;
   skill?: string;

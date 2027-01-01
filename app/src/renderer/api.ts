@@ -117,6 +117,10 @@ export interface LmxBridge {
   perf(patch?: { maxSpeed?: boolean; later?: boolean }): Promise<{ maxSpeed: boolean } | null>;
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
+  verifyBot(chat: string, folder: string, command: string): Promise<{ ok: boolean; output: string } | null>;
+  stopVerification(chat: string): Promise<void>;
+  restoreDelegateTasks(chat: string, tasks: unknown[]): Promise<void>;
+  settleDelegateTasks(chat: string): Promise<DelegateTaskView[]>;
   hubSearch(q: string): Promise<{ hits?: HubHit[]; error?: string } | null>;
   look(q: string, kind: string): Promise<{ hits: Found[]; note?: string } | { open: string; pick?: string; media?: 'image' | 'video' } | { error: string } | null>;
   face(name: string): Promise<string | null>;
@@ -271,6 +275,8 @@ export interface DeviceDownloadState {
 
 export interface DelegateTaskView {
   id: string;
+  chatId?: string;
+  replaces?: string;
   deviceId: string;
   deviceName: string;
   model: string;

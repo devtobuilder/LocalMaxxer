@@ -132,6 +132,8 @@ An RTX 3090 moves 936 GB per second. These two cheap cards only move a little ov
 
 Put a few of them in a **cycle** and they work as a team: every bot hands its results and files to the next one, so nothing gets lost on the way.
 
+For an unattended coding job, set a single Bot’s folder and **Completion check**, for example `npm test`. Choose a command whose exit status checks the job’s acceptance criteria and that is safe to run again. LocalMaxxer runs it locally and can send failed verification back to the Bot for up to three repair attempts. The run stays open while delegated work is outstanding or a failed delegation has no successful replacement. When a run fills its context, it continues from a summary in a fresh chat with the same job checkpoint and worker results. If LocalMaxxer is restarted, an interrupted run can pick up after the app reopens and the chat store is available.
+
 <table>
 <tr><th width="200" align="left">What bots can do</th><th width="690" align="left">How it works</th></tr>
 <tr><td><b>Any PC task</b></td><td>On Windows, Linux and Mac</td></tr>

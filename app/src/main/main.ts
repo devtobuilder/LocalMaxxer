@@ -22,6 +22,7 @@ import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
 import { VideoMaker, VideoToolResult } from './video';
+import { runVerification } from './verification';
 
 runPendingWipe();
 
@@ -229,6 +230,8 @@ async function repoInfo(repo: string, model: string) {
 }
 const browsers = new Map<string, AgentBrowser>();
 const owners = new Map<string, string>();
+const delegateOwners = new Map<string, string>();
+const verifiers = new Map<string, AbortController>();
 let viewing = '';
 let viewBox: Electron.Rectangle | null = null;
 function browserOf(owner: string): AgentBrowser {
@@ -460,7 +463,7 @@ function defaultWorkspace(): string {
 async function runDelegateTool(m: { id: string; call: string; args?: Record<string, string> }): Promise<void> {
   let r: { ok: boolean; title: string; text: string; model?: string };
   try {
-    r = await devices().runDelegateTool(m.args ?? {}, m.id);
+    r = await devices().runDelegateTool(m.args ?? {}, m.id, delegateOwners.get(m.id));
   } catch (e) {
     r = { ok: false, title: 'Device delegation failed', text: e instanceof Error ? e.message : String(e) };
   }
@@ -665,7 +668,10 @@ function startEngine(): void {
       pcOverlay.onEngine(m);
       if (hidden) return;
     }
-    if (m && (m.type === 'done' || m.type === 'error') && typeof m.id === 'string') owners.delete(m.id);
+    if (m && (m.type === 'done' || m.type === 'error') && typeof m.id === 'string') {
+      owners.delete(m.id);
+      delegateOwners.delete(m.id);
+    }
     if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : m.name === 'delegate' ? runDelegateTool(m) : runBrowserTool(m));
     if (m && m.type === 'video_frames' && typeof m.raw === 'string') {
       void finishClip(m as unknown as Parameters<typeof finishClip>[0]);
@@ -838,12 +844,14 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         } catch (err) {
           console.error('a picture could not be prepared', err);
         }
-        const g = msg as { id?: unknown; agent?: { pc?: unknown; quiet?: unknown; browser?: unknown; devices?: unknown } };
+        const g = msg as { id?: unknown; chat?: unknown; delegateScope?: unknown; agent?: { pc?: unknown; quiet?: unknown; browser?: unknown; devices?: unknown } };
         if (g.agent && g.agent.pc !== true) {
           const devSummary = devices().agentPromptSummary();
           if (devSummary) g.agent.devices = devSummary;
         }
         if (typeof g.id === 'string') owners.set(g.id, typeof g.agent?.browser === 'string' && /^[\w-]{1,40}$/.test(g.agent.browser) ? g.agent.browser : '');
+        const scope = g.delegateScope ?? g.chat;
+        if (typeof g.id === 'string' && g.agent && typeof scope === 'string' && /^[\w-]{1,80}$/.test(scope)) delegateOwners.set(g.id, scope);
         if (g.agent?.pc === true && typeof g.id === 'string') {
           const quiet = g.agent.quiet === true;
           delete g.agent.quiet;
@@ -1421,8 +1429,25 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     downloads.on('state', (s) => toUI({ type: 'download', ...s }));
     devices().on('change', (s) => toUI({ type: 'devices_state', ...s }));
+    devices().on('task', (task) => toUI({ type: 'delegate_checkpoint', task }));
 
     ipcMain.handle('lmx:devicesState', (e) => (fromOurUI(e.senderFrame?.url) ? devices().snapshot(true) : null));
+    ipcMain.handle('lmx:restoreDelegateTasks', (e, chat: unknown, tasks: unknown) => {
+      if (fromOurUI(e.senderFrame?.url) && typeof chat === 'string' && Array.isArray(tasks)) return devices().restoreTasks(chat, tasks);
+    });
+    ipcMain.handle('lmx:settleDelegateTasks', (e, chat: unknown) => {
+      if (fromOurUI(e.senderFrame?.url) && typeof chat === 'string') return devices().settleTasks(chat);
+      return [];
+    });
+    ipcMain.handle('lmx:stopVerification', (e, chat: unknown) => {
+      if (fromOurUI(e.senderFrame?.url) && typeof chat === 'string') verifiers.get(chat)?.abort();
+    });
+    ipcMain.handle('lmx:verifyBot', (e, chat: unknown, folder: unknown, command: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof chat !== 'string' || verifiers.has(chat) || typeof folder !== 'string' || !path.isAbsolute(folder) || typeof command !== 'string' || !command.trim() || command.length > 2000) return null;
+      const cancel = new AbortController();
+      verifiers.set(chat, cancel);
+      return runVerification(folder, command, cancel.signal).finally(() => verifiers.delete(chat));
+    });
     ipcMain.handle('lmx:devicesEnabled', (e, on: unknown) => (fromOurUI(e.senderFrame?.url) ? devices().setEnabled(Boolean(on)) : null));
     ipcMain.handle('lmx:devicesSave', (e, rec: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !rec || typeof rec !== 'object') return null;
@@ -1508,6 +1533,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
   app.on('before-quit', (e) => {
     if (quitting) return;
     quitting = true;
+    for (const verifier of verifiers.values()) verifier.abort();
     closeBrowsers();
     engine?.send({ type: 'unload' });
     engine?.stop();

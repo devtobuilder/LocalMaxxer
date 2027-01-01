@@ -115,6 +115,8 @@ export interface DeviceManagerOptions {
 
 export interface DelegateTaskView {
   id: string;
+  chatId?: string;
+  replaces?: string;
   deviceId: string;
   deviceName: string;
   model: string;
@@ -864,6 +866,7 @@ export class DeviceManager extends EventEmitter {
   private devices: DeviceRecord[] = [];
   private rt = new Map<string, RuntimeEntry>();
   private tasks = new Map<string, DelegateTaskInternal>();
+  private retainedScopes = new Set<string>();
   private nextTask = 1;
   private autoProbed = false;
 
@@ -964,6 +967,8 @@ export class DeviceManager extends EventEmitter {
   private taskView(t: DelegateTaskInternal): DelegateTaskView {
     return {
       id: t.id,
+      chatId: t.chatId,
+      replaces: t.replaces,
       deviceId: t.deviceId,
       deviceName: t.deviceName,
       model: t.model,
@@ -2591,6 +2596,7 @@ export class DeviceManager extends EventEmitter {
       t.status = 'error';
       t.error = 'Stopped by user';
       t.finishedAt = Date.now();
+      this.emit('task', this.taskView(t));
       this.notify();
     }
     return this.snapshot();
@@ -2608,11 +2614,39 @@ export class DeviceManager extends EventEmitter {
     }
   }
 
-  private startBackgroundTask(turnId: string, d: DeviceRecord, prompt: string, system?: string, maxTokens?: number): DelegateTaskInternal {
+  async settleTasks(chatId: string): Promise<DelegateTaskView[]> {
+    const tasks = [...this.tasks.values()].filter((task) => task.chatId === chatId);
+    await this.waitForTasks(tasks, 300);
+    return tasks.map((task) => this.taskView(task));
+  }
+
+  async restoreTasks(chatId: string, tasks: DelegateTaskView[]): Promise<void> {
+    this.retainedScopes.add(chatId);
+    const needed = new Set<string>();
+    for (const task of tasks) {
+      if (!task || !/^t\d+$/.test(task.id) || task.chatId !== chatId || this.tasks.has(task.id) || !['running', 'done', 'error'].includes(task.status)) continue;
+      if (task.status === 'running' || task.status === 'error') needed.add(task.deviceId);
+      this.tasks.set(task.id, {
+        ...task,
+        ...(task.status === 'running' ? { status: 'error', error: 'Interrupted by app restart. Retry or verify locally.', finishedAt: Date.now() } : {}),
+        turnId: '',
+        abort: new AbortController(),
+        promise: Promise.resolve(),
+      });
+    }
+    this.notify();
+    if (this.enabled) await Promise.all([...needed].map(async (id) => {
+      const device = this.devices.find((d) => d.id === id);
+      if (!device || !device.selectedModel || ['loaded', 'busy', 'loading', 'downloading'].includes(this.ensureRuntime(id).status)) return;
+      await this.loadDevice(id);
+    }));
+  }
+
+  private startBackgroundTask(turnId: string, d: DeviceRecord, prompt: string, system?: string, maxTokens?: number, chatId?: string, replaces?: string): DelegateTaskInternal {
     const r = this.ensureRuntime(d.id);
     const ep = this.endpointFor(d)!;
     const model = r.loadedModel || d.selectedModel || d.id;
-    const id = `t${this.nextTask++}`;
+    const id = `t${Date.now()}${this.nextTask++}`;
     const abort = new AbortController();
     const noToolsRule = 'STRICT RULE: You have NO shell, NO tools, and NO access to local files or folders. Work strictly from the data, hex dumps, logs, or code pasted into the user message. NEVER claim to have run commands, inspected files on disk, or observed tool output—if required file data is missing, state clearly what bytes/files you need or return a script for the main agent to run.';
     const messages: Array<{ role: string; content: string }> = [
@@ -2640,6 +2674,8 @@ export class DeviceManager extends EventEmitter {
 
     const task: DelegateTaskInternal = {
       id,
+      chatId,
+      replaces,
       turnId,
       deviceId: d.id,
       deviceName: d.name,
@@ -2735,28 +2771,31 @@ export class DeviceManager extends EventEmitter {
           task.finishedAt = Date.now();
         }
       } finally {
+        this.emit('task', this.taskView(task));
         this.notify();
       }
     })();
 
     this.tasks.set(id, task);
+    this.emit('task', this.taskView(task));
     if (this.tasks.size > 64) {
-      const oldest = this.tasks.keys().next().value;
-      if (oldest && this.tasks.get(oldest)?.status !== 'running') this.tasks.delete(oldest);
+      const oldest = [...this.tasks.values()].find((t) => t.status !== 'running' && (!t.chatId || !this.retainedScopes.has(t.chatId)));
+      if (oldest) this.tasks.delete(oldest.id);
     }
     this.notify();
     return task;
   }
 
-  async runDelegateTool(args: Record<string, string>, turnId: string): Promise<ToolResult> {
+  async runDelegateTool(args: Record<string, string>, turnId: string, chatId?: string): Promise<ToolResult> {
     if (!this.enabled) {
       return { ok: false, title: 'Multi-Device mode is off', text: 'Multi-Device mode is disabled in Settings → Devices.' };
     }
     const action = String(args.action ?? (args.task ? 'wait' : args.prompt ? 'start' : 'list')).trim().toLowerCase();
+    const belongs = (t: DelegateTaskInternal): boolean => chatId ? t.chatId === chatId : t.turnId === turnId;
 
     if (action === 'list') {
       const summary = this.agentPromptSummary();
-      const running = Array.from(this.tasks.values()).filter((t) => t.status === 'running');
+      const running = Array.from(this.tasks.values()).filter((t) => belongs(t) && t.status === 'running');
       const lines = [
         summary ? `Loaded remote device agents:\n${summary}` : 'No remote device agents are currently loaded.',
         running.length
@@ -2770,9 +2809,10 @@ export class DeviceManager extends EventEmitter {
       const want = String(args.task ?? '').trim();
       const list = want && want !== 'all'
         ? want.split(',').map((k) => this.tasks.get(k.trim())).filter((t): t is DelegateTaskInternal => Boolean(t))
-        : Array.from(this.tasks.values()).slice(-10);
-      if (!list.length) return { ok: true, title: 'No device tasks', text: 'No remote device tasks have been started yet.' };
-      const lines = list.map((t) => {
+        : Array.from(this.tasks.values()).filter(belongs).slice(-10);
+      const scoped = list.filter(belongs);
+      if (!scoped.length) return { ok: true, title: 'No device tasks', text: 'No remote device tasks have been started in this chat.' };
+      const lines = scoped.map((t) => {
         const secs = (((t.finishedAt ?? Date.now()) - t.startedAt) / 1000).toFixed(1);
         if (t.status === 'running') return `[${t.id}] RUNNING on ${t.deviceId} (${t.model}, ${secs}s): ${t.prompt}`;
         if (t.status === 'error') return `[${t.id}] ERROR on ${t.deviceId} (${secs}s): ${t.error}`;
@@ -2794,7 +2834,11 @@ export class DeviceManager extends EventEmitter {
         };
       }
       const maxTok = Number(args.max_tokens) || undefined;
-      const task = this.startBackgroundTask(turnId, d, prompt, args.system, maxTok);
+      const prior = args.task ? this.tasks.get(args.task.trim()) : undefined;
+      if (args.task && (!prior || !belongs(prior) || prior.status !== 'error')) {
+        return { ok: false, title: 'Task cannot be replaced', text: 'The task to replace must be a failed task from this chat.' };
+      }
+      const task = this.startBackgroundTask(turnId, d, prompt, args.system, maxTok, chatId, prior?.replaces ?? prior?.id);
       return {
         ok: true,
         title: `Started ${task.id} on ${d.name}`,
@@ -2807,7 +2851,7 @@ export class DeviceManager extends EventEmitter {
       const ids = want === 'all' || !want
         ? Array.from(this.tasks.values()).filter((t) => t.turnId === turnId).map((t) => t.id)
         : want.split(',').map((s) => s.trim()).filter(Boolean);
-      const targets = ids.map((k) => this.tasks.get(k)).filter((t): t is DelegateTaskInternal => Boolean(t));
+      const targets = ids.map((k) => this.tasks.get(k)).filter((t): t is DelegateTaskInternal => Boolean(t && belongs(t)));
       if (!targets.length) {
         return { ok: false, title: 'No matching tasks', text: `No tasks found for "${want}".` };
       }
@@ -2840,7 +2884,7 @@ export class DeviceManager extends EventEmitter {
         };
       }
       const maxTok = Number(args.max_tokens) || undefined;
-      const task = this.startBackgroundTask(turnId, d, prompt, args.system, maxTok);
+      const task = this.startBackgroundTask(turnId, d, prompt, args.system, maxTok, chatId);
       const timeoutSec = Math.max(5, Math.min(280, Number(args.timeout) || 180));
       await this.waitForTasks([task], timeoutSec);
       const secs = (((task.finishedAt ?? Date.now()) - task.startedAt) / 1000).toFixed(1);

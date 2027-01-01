@@ -5,14 +5,15 @@ let dirty = false;
 let failed: (() => void) | null = null;
 let flushTimer: number | undefined;
 
-async function write(): Promise<void> {
-  if (!vault) return;
+async function write(): Promise<boolean> {
+  if (!vault) return false;
   dirty = false;
   const ok = pin ? await window.lmx.vaultSave(JSON.parse(JSON.stringify(vault))) : await window.lmx.bookSave(JSON.stringify(vault));
   if (!ok) {
     dirty = true;
     failed?.();
   }
+  return ok;
 }
 
 function flush(): void {
@@ -119,9 +120,9 @@ export function vaultOn(): boolean {
   return vault !== null && pin;
 }
 
-export function flushNow(): void {
+export function flushNow(): Promise<boolean> {
   window.clearTimeout(flushTimer);
-  void write();
+  return write();
 }
 
 export function plainSnapshot(): Record<string, string> {

@@ -59,7 +59,7 @@ interface Draft<T> {
 const SOON = 2 * 60_000;
 const K = (n: number) => (n >= 1048576 ? `${n / 1048576}M` : `${n / 1024}K`);
 const copy = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
-const botSig = (b: Bot) => JSON.stringify([b.name, b.label ?? '', b.look, b.prompt, b.skill ?? '', b.schedule, b.enabled, b.model ?? '', b.context ?? 0, b.thinking, b.folder ?? '', b.alert]);
+const botSig = (b: Bot) => JSON.stringify([b.name, b.label ?? '', b.look, b.prompt, b.skill ?? '', b.schedule, b.enabled, b.model ?? '', b.context ?? 0, b.thinking, b.folder ?? '', b.alert, b.verify ?? '']);
 const cycleSig = (c: Cycle) => JSON.stringify([c.name, c.steps, c.schedule, c.enabled]);
 
 export function createMaxxBot(deps: MaxxDeps) {
@@ -523,6 +523,10 @@ export function createMaxxBot(deps: MaxxDeps) {
           dots),
         block('Job', '', h('div', { class: 'mb-ask' }, area, deps.mic((t) => { area.value = `${area.value.trimEnd()} ${t}`.trim(); b.prompt = area.value; }))),
         block('Skill', 'optional', skillBox(b)),
+        ...(!b.kind || b.kind === 'agent' ? [block('Completion check', 'optional',
+          h('label', { class: 'mb-ask' }, 'Command to run in the bot’s folder',
+            text('mb-big-name', b.verify ?? '', 'e.g. npm test', 2000, (v) => { b.verify = v.trim() || undefined; })),
+          h('p', { class: 'sub' }, 'LocalMaxxer runs this command automatically. The job finishes when it passes. Use a check that can safely run again.'))] : []),
         block('Run', '', real && bossOf(real) ? h('div', { class: 'mb-ruled' }, icon('repeat', 16), h('span', null, `“${bossOf(real)!.name}” decides when this bot runs.`), h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => leave(() => editCycle(bossOf(real)!)) }, 'Open the cycle')) : scheduleEditor(b, () => tellFoot())),
         block('Settings', '', h('div', { class: 'mb-sets' },
           row('Tell me by', b.alert === 'screen' ? small('play', 'Show me', () => void window.lmx.alert({ id: b.id, name: b.name, label: b.label ?? '', look: b.look, text: 'The job is done. My report shows up here.', trial: true })) : null, seg(b.alert, [['note', 'Message', 'chat'], ['screen', 'Whole screen', 'expand']], (v) => { b.alert = v; })),
