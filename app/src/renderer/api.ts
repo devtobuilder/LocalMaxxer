@@ -182,6 +182,7 @@ export interface LmxBridge {
 export interface SshDeviceConfig {
   user: string;
   host: string;
+  backend?: 'llama' | 'lmx';
   interfaceAlias?: string;
   hostKeyAlias?: string;
   mac?: string;
@@ -191,6 +192,7 @@ export interface SshDeviceConfig {
   localPort: number;
   remoteModelDir: string;
   remoteLlamaBin: string;
+  remoteLmxBin?: string;
   remoteLdPath?: string;
 }
 

@@ -137,18 +137,22 @@ const DEVICE_MODEL_NAMES: Record<string, string> = {
   'deepseek-v4.1-flash': 'DeepSeek V4.1 Flash',
 };
 
+const SHARED_DRAFTER_MODEL: Record<string, string> = {
+  'qwen4-35b-a3b-uncensored': 'qwen4-35b-a3b',
+};
+
 function buildDeviceCatalog(): CatalogEntry[] {
   const all = downloads.all();
   const root = modelsDir();
   const visionModels = new Set(all.filter((v) => v.eyes).map((v) => v.model));
-  const turboModels = new Set(all.filter((v) => v.drafter).map((v) => v.model));
-  const out: CatalogEntry[] = [];
+  const drafterMap = new Map<string, VariantSpec>();
   for (const v of all) {
-    if (v.drafter || v.eyes || NON_CHAT_DEVICE_MODELS.has(v.model)) continue;
-    if (v.info?.media === 'image' || v.info?.media === 'video') continue;
-    const files = v.files
+    if (v.drafter) drafterMap.set(v.model, v);
+  }
+  const mapFiles = (v: VariantSpec, filterGguf: boolean) =>
+    v.files
       .map((f, idx) => ({ f, idx }))
-      .filter(({ f }) => f.path.toLowerCase().endsWith('.gguf'))
+      .filter(({ f }) => !filterGguf || f.path.toLowerCase().endsWith('.gguf'))
       .map(({ f, idx }) => {
         const name = path.posix.basename(f.path);
         const url = f.url ?? `https://huggingface.co/${v.repo}/resolve/${v.revision}/${f.path.split('/').map(encodeURIComponent).join('/')}`;
@@ -159,7 +163,15 @@ function buildDeviceCatalog(): CatalogEntry[] {
         } catch {}
         return { name, url, bytes: f.bytes, localPath };
       });
+
+  const out: CatalogEntry[] = [];
+  for (const v of all) {
+    if (v.drafter || v.eyes || NON_CHAT_DEVICE_MODELS.has(v.model)) continue;
+    if (v.info?.media === 'image' || v.info?.media === 'video') continue;
+    const files = mapFiles(v, true);
     if (!files.length) continue;
+    const draftSpec = drafterMap.get(v.model) ?? drafterMap.get(SHARED_DRAFTER_MODEL[v.model] ?? '');
+    const drafterFiles = draftSpec ? mapFiles(draftSpec, false) : undefined;
     const primary = files.find((f) => /-00001-of-/i.test(f.name)) ?? files[0];
     const totalBytes = files.reduce((sum, f) => sum + f.bytes, 0);
     out.push({
@@ -174,8 +186,9 @@ function buildDeviceCatalog(): CatalogEntry[] {
       primaryFile: primary.name,
       onMainPc: files.every((f) => Boolean(f.localPath)),
       vision: Boolean(v.info?.sees || visionModels.has(v.model)),
-      turbo: turboModels.has(v.model),
+      turbo: Boolean(draftSpec),
       files,
+      drafterFiles,
     });
   }
   return out;

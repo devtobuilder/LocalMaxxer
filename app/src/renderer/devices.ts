@@ -144,6 +144,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
         ssh: {
           user: '',
           host: '',
+          backend: 'llama',
           interfaceAlias: '',
           hostKeyAlias: '',
           mac: '',
@@ -153,6 +154,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
           localPort: 18081 + snap.devices.length,
           remoteModelDir: '$HOME/.local/share/ai-workbench/models',
           remoteLlamaBin: 'llama-server',
+          remoteLmxBin: '$HOME/.local/share/ai-workbench/lmx/lmx-engine',
           remoteLdPath: '',
         },
         http: {
@@ -170,6 +172,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
     const ssh = (d.ssh ??= {
       user: '',
       host: '',
+      backend: 'llama',
       interfaceAlias: '',
       hostKeyAlias: '',
       mac: '',
@@ -179,6 +182,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       localPort: 18081 + snap.devices.length,
       remoteModelDir: '$HOME/.local/share/ai-workbench/models',
       remoteLlamaBin: 'llama-server',
+      remoteLmxBin: '$HOME/.local/share/ai-workbench/lmx/lmx-engine',
       remoteLdPath: '',
     });
     const httpCfg = (d.http ??= { baseUrl: 'http://192.168.1.50:8080/v1', apiKey: '' });
@@ -259,12 +263,31 @@ export function createDevicesSection(deps: DevicesUiDeps) {
             setRow('SSH private key', 'Optional path to key file (leave blank for default ~/.ssh).', inp(ssh.identityFile ?? '', 'Default SSH key', (v) => { ssh.identityFile = v; })),
             setRow('SSH known_hosts', 'Optional path to known_hosts file.', inp(ssh.knownHostsFile ?? '', 'Default known_hosts', (v) => { ssh.knownHostsFile = v; })),
             setRow('Remote models folder', 'Directory containing .gguf models on the remote machine.', inp(ssh.remoteModelDir, '$HOME/.local/share/ai-workbench/models', (v) => { ssh.remoteModelDir = v; })),
-            setRow('Remote llama-server path', 'Binary name or directory containing llama-server.', inp(ssh.remoteLlamaBin, 'llama-server', (v) => { ssh.remoteLlamaBin = v; })),
-            setRow('Remote LD_LIBRARY_PATH', 'Optional CUDA library path on the remote machine.', inp(ssh.remoteLdPath ?? '', 'Optional', (v) => { ssh.remoteLdPath = v; })),
-            setRow('Ports (remote / tunnel)', 'Remote server port and local forwarded port.', h('div', { class: 'dev-ports' },
-              inp(String(ssh.remotePort), '8080', (v) => { ssh.remotePort = Number(v) || 8080; }, 'number'),
-              inp(String(ssh.localPort), '18081', (v) => { ssh.localPort = Number(v) || 18081; }, 'number'),
-            )),
+            setRow(
+              'Inference engine',
+              'Use LocalMaxxer Engine for NVMe/RAM MoE streaming and Turbo (DFlash2), or llama-server for standard GGUFs.',
+              select(
+                [
+                  { value: 'llama', label: 'llama-server', sub: 'Standard llama.cpp server over SSH tunnel' },
+                  { value: 'lmx', label: 'LocalMaxxer Engine', sub: 'lmx-engine · NVMe MoE streaming + Turbo (DFlash2)' },
+                ],
+                ssh.backend === 'lmx' ? 'lmx' : 'llama',
+                (v) => { ssh.backend = v === 'lmx' ? 'lmx' : 'llama'; render(); },
+                { cls: 'sel-plain', width: 280 },
+              ),
+            ),
+            ...(ssh.backend === 'lmx'
+              ? [
+                  setRow('Remote lmx-engine path', 'Path to the Linux lmx-engine binary on the remote machine.', inp(ssh.remoteLmxBin ?? '$HOME/.local/share/ai-workbench/lmx/lmx-engine', '$HOME/.local/share/ai-workbench/lmx/lmx-engine', (v) => { ssh.remoteLmxBin = v; })),
+                ]
+              : [
+                  setRow('Remote llama-server path', 'Binary name or directory containing llama-server.', inp(ssh.remoteLlamaBin, 'llama-server', (v) => { ssh.remoteLlamaBin = v; })),
+                  setRow('Remote LD_LIBRARY_PATH', 'Optional CUDA library path on the remote machine.', inp(ssh.remoteLdPath ?? '', 'Optional', (v) => { ssh.remoteLdPath = v; })),
+                  setRow('Ports (remote / tunnel)', 'Remote server port and local forwarded port.', h('div', { class: 'dev-ports' },
+                    inp(String(ssh.remotePort), '8080', (v) => { ssh.remotePort = Number(v) || 8080; }, 'number'),
+                    inp(String(ssh.localPort), '18081', (v) => { ssh.localPort = Number(v) || 18081; }, 'number'),
+                  )),
+                ]),
           ]
         : [
             setRow('Base URL', 'OpenAI-compatible endpoint URL (e.g. http://192.168.1.50:8080/v1).', inp(httpCfg.baseUrl, 'http://192.168.1.50:8080/v1', (v) => { httpCfg.baseUrl = v; })),
@@ -310,9 +333,11 @@ export function createDevicesSection(deps: DevicesUiDeps) {
         if (seen.has(val)) return;
         seen.add(val);
         const gb = c.totalBytes / 1e9;
+        const isLmx = d.ssh?.backend === 'lmx';
         let fit = '';
         if (vramTotal > 0 && gb <= vramTotal - 0.5) fit = 'Fits in VRAM';
         else if (vramTotal > 0 && ramTotal > 0 && gb <= vramTotal + ramTotal - 1.5) fit = 'VRAM + RAM';
+        else if (isLmx && ramTotal >= 14 && gb <= 45) fit = 'Streams via NVMe';
         else if (vramTotal > 0 && ramTotal > 0) fit = 'Larger than RAM';
         const subParts = [
           sizeWord(c.totalBytes),
@@ -354,8 +379,9 @@ export function createDevicesSection(deps: DevicesUiDeps) {
     const gpuName = d.hardware.gpu || d.gpu || 'Not scanned yet';
     const vramTotal = d.hardware.vramTotalGb ?? (d.vramGb || undefined);
     const ramTotal = d.hardware.ramTotalGb ?? (d.ramGb || undefined);
+    const isLmx = d.type === 'ssh' && d.ssh?.backend === 'lmx';
     const addr = d.type === 'ssh'
-      ? `${d.ssh?.user ?? ''}@${d.ssh?.host ?? ''}${d.ssh?.interfaceAlias ? `%${d.ssh.interfaceAlias}` : ''} · :${d.ssh?.localPort ?? ''}`
+      ? `${d.ssh?.user ?? ''}@${d.ssh?.host ?? ''}${d.ssh?.interfaceAlias ? `%${d.ssh.interfaceAlias}` : ''}${isLmx ? ' · lmx-engine' : ` · :${d.ssh?.localPort ?? ''}`}`
       : (d.http?.baseUrl ?? '');
 
     const onProbe = async () => {
@@ -520,6 +546,23 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       ),
       d.type === 'ssh'
         ? setRow(
+            'Engine',
+            isLmx
+              ? 'LocalMaxxer Engine · streams cold MoE experts from NVMe/RAM and supports Turbo (DFlash2).'
+              : 'llama-server · best for models that fit 100% inside remote VRAM.',
+            select(
+              [
+                { value: 'llama', label: 'llama-server', sub: 'Standard llama.cpp server' },
+                { value: 'lmx', label: 'LocalMaxxer Engine', sub: 'NVMe MoE streaming + Turbo (DFlash2)' },
+              ],
+              isLmx ? 'lmx' : 'llama',
+              (v) => void savePatch({ ssh: { ...d.ssh!, backend: v === 'lmx' ? 'lmx' : 'llama' } }),
+              { cls: 'sel-plain', width: 220, disabled: busy || loaded },
+            ),
+          )
+        : null,
+      d.type === 'ssh'
+        ? setRow(
             'Context length',
             'How much conversation context this device keeps in VRAM.',
             select(
@@ -532,9 +575,11 @@ export function createDevicesSection(deps: DevicesUiDeps) {
         : null,
       setRow(
         'Turbo',
-        d.hardware.draftPath
-          ? 'Speculative drafter detected on this machine.'
-          : 'Automatically enables speculative drafting when a drafter is present on this device.',
+        isLmx
+          ? 'Uses LocalMaxxer Turbo (DFlash2) automatically when a drafter is downloaded for the model.'
+          : d.hardware.draftPath
+            ? 'Speculative drafter detected on this machine.'
+            : 'Automatically enables speculative drafting when a drafter is present on this device.',
         turboSw,
       ),
       d.activeTasks.length

@@ -9,6 +9,7 @@ import * as path from 'node:path';
 export interface SshDeviceConfig {
   user: string;
   host: string;
+  backend?: 'llama' | 'lmx';
   interfaceAlias?: string;
   hostKeyAlias?: string;
   mac?: string;
@@ -18,6 +19,7 @@ export interface SshDeviceConfig {
   localPort: number;
   remoteModelDir: string;
   remoteLlamaBin: string;
+  remoteLmxBin?: string;
   remoteLdPath?: string;
 }
 
@@ -90,6 +92,7 @@ export interface CatalogVariant {
 
 export interface CatalogEntry extends CatalogVariant {
   files: CatalogFileSpec[];
+  drafterFiles?: CatalogFileSpec[];
 }
 
 export interface DeviceDownloadState {
@@ -157,8 +160,240 @@ interface RuntimeEntry {
   hardware: DeviceHardware;
   error: string | null;
   tunnel: ChildProcess | null;
+  lmx: LmxRemoteClient | null;
+  lmxModel: string | null;
+  lmxVariant: string | null;
   download: DeviceDownloadState | null;
   dlCtrl: DownloadController | null;
+}
+
+const DEFAULT_LMX_BIN = '$HOME/.local/share/ai-workbench/lmx/lmx-engine';
+const MAX_LMX_FRAME = 16 * 1024 * 1024;
+
+class LmxRemoteClient extends EventEmitter {
+  private child: ChildProcess | null = null;
+  private buf: Buffer = Buffer.alloc(0);
+  private stderrBuf = '';
+  private closed = false;
+  private nextReq = 1;
+
+  get alive(): boolean {
+    return this.child !== null && !this.closed && this.child.exitCode === null;
+  }
+
+  get recentLog(): string {
+    return this.stderrBuf.trim().slice(-400);
+  }
+
+  async start(ssh: SshDeviceConfig, target: string): Promise<void> {
+    const modelDir = ssh.remoteModelDir || '$HOME/.local/share/ai-workbench/models';
+    const bin = ssh.remoteLmxBin?.trim() || DEFAULT_LMX_BIN;
+    const cmd = [
+      'pkill -f "[l]mx-engine serve" 2>/dev/null || true',
+      'sleep 0.2',
+      `BIN=${shPath(bin)}`,
+      'if [ ! -x "$BIN" ]; then echo "LMX_NOT_FOUND:$BIN" >&2; exit 127; fi',
+      `LMX_MODELS=${shPath(modelDir)} LMX_ALLCORES=1 exec "$BIN" serve`,
+    ].join('; ');
+
+    const child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, cmd], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.child = child;
+    this.buf = Buffer.alloc(0);
+    this.stderrBuf = '';
+    this.closed = false;
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      this.buf = this.buf.length ? Buffer.concat([this.buf, chunk]) : chunk;
+      while (this.buf.length >= 4) {
+        const n = this.buf.readUInt32LE(0);
+        if (n > MAX_LMX_FRAME) {
+          this.stop();
+          return;
+        }
+        if (this.buf.length < 4 + n) break;
+        const body = this.buf.subarray(4, 4 + n).toString('utf8');
+        this.buf = this.buf.subarray(4 + n);
+        try {
+          this.emit('message', JSON.parse(body));
+        } catch {}
+      }
+    });
+    child.stderr?.on('data', (d: Buffer) => {
+      this.stderrBuf = (this.stderrBuf + d.toString('utf8')).slice(-2000);
+    });
+    child.stdin?.on('error', () => {});
+    child.on('exit', (code) => {
+      this.closed = true;
+      if (this.child === child) this.child = null;
+      this.emit('closed', code ?? -1);
+    });
+    child.on('error', (err) => {
+      this.stderrBuf += `\n${String(err)}`;
+      this.closed = true;
+      if (this.child === child) this.child = null;
+      this.emit('closed', -1);
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      let done = false;
+      const finish = (err?: Error) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.off('message', onMsg);
+        this.off('closed', onClose);
+        if (err) reject(err);
+        else resolve();
+      };
+      const onMsg = (m: Record<string, unknown>) => {
+        if (m && m.type === 'hello') finish();
+      };
+      const onClose = () => finish(new Error(this.recentLog || 'Remote lmx-engine exited before handshake'));
+      const timer = setTimeout(() => finish(new Error('Timed out waiting for remote lmx-engine handshake')), 15_000);
+      this.on('message', onMsg);
+      this.on('closed', onClose);
+    });
+  }
+
+  send(msg: Record<string, unknown>): boolean {
+    if (!this.child?.stdin || this.closed) return false;
+    const body = Buffer.from(JSON.stringify(msg), 'utf8');
+    if (body.length > MAX_LMX_FRAME) return false;
+    const head = Buffer.alloc(4);
+    head.writeUInt32LE(body.length, 0);
+    try {
+      this.child.stdin.write(Buffer.concat([head, body]));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  request(msg: Record<string, unknown>, acceptTypes: string[], timeoutMs = 120_000): Promise<Record<string, unknown>> {
+    const id = String(msg.id ?? `r${this.nextReq++}`);
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (err: Error | null, res?: Record<string, unknown>) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.off('message', onMsg);
+        this.off('closed', onClose);
+        if (err) reject(err);
+        else resolve(res!);
+      };
+      const onMsg = (m: Record<string, unknown>) => {
+        if (!m || typeof m !== 'object') return;
+        if (m.id !== id) return;
+        const t = String(m.type ?? '');
+        if (t === 'error') {
+          finish(new Error(String(m.message ?? 'Remote lmx-engine error')));
+        } else if (acceptTypes.includes(t)) {
+          finish(null, m);
+        }
+      };
+      const onClose = () => finish(new Error(this.recentLog || 'Remote lmx-engine connection closed'));
+      const timer = setTimeout(() => finish(new Error('Remote lmx-engine request timed out')), timeoutMs);
+      this.on('message', onMsg);
+      this.on('closed', onClose);
+      if (!this.send({ ...msg, id })) {
+        finish(new Error('Remote lmx-engine is not running'));
+      }
+    });
+  }
+
+  generate(
+    opts: {
+      model: string;
+      variant?: string | null;
+      context: number;
+      turbo: boolean;
+      maxTokens: number;
+      messages: Array<{ role: string; content: string }>;
+    },
+    signal?: AbortSignal,
+    timeoutMs = 240_000,
+  ): Promise<{ text: string; tokS?: number }> {
+    const id = `g${this.nextReq++}`;
+    return new Promise((resolve, reject) => {
+      let text = '';
+      let thinking = '';
+      let done = false;
+      const finish = (err: Error | null, res?: { text: string; tokS?: number }) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.off('message', onMsg);
+        this.off('closed', onClose);
+        signal?.removeEventListener('abort', onAbort);
+        if (err) reject(err);
+        else resolve(res!);
+      };
+      const onAbort = () => {
+        this.send({ type: 'cancel', id });
+        finish(new Error('Aborted'));
+      };
+      const onMsg = (m: Record<string, unknown>) => {
+        if (!m || typeof m !== 'object' || m.id !== id) return;
+        const t = String(m.type ?? '');
+        if (t === 'tokens') {
+          const chunk = typeof m.text === 'string' ? m.text : '';
+          if (m.redo) text = chunk;
+          else if (m.think) thinking += chunk;
+          else text += chunk;
+        } else if (t === 'done') {
+          const stats = m.stats as { tok_s?: number } | undefined;
+          const out = text.trim() || thinking.trim() || '(empty response)';
+          finish(null, { text: out, tokS: typeof stats?.tok_s === 'number' ? stats.tok_s : undefined });
+        } else if (t === 'error') {
+          finish(new Error(String(m.message ?? 'Remote lmx-engine generation failed')));
+        }
+      };
+      const onClose = () => finish(new Error(this.recentLog || 'Remote lmx-engine disconnected during generation'));
+      const timer = setTimeout(() => {
+        this.send({ type: 'cancel', id });
+        finish(new Error('Remote lmx-engine generation timed out'));
+      }, timeoutMs);
+
+      if (signal) {
+        if (signal.aborted) { finish(new Error('Aborted')); return; }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.on('message', onMsg);
+      this.on('closed', onClose);
+
+      const payload: Record<string, unknown> = {
+        type: 'generate',
+        id,
+        model: opts.model,
+        context: opts.context,
+        turbo: opts.turbo,
+        effort: 'off',
+        max_tokens: opts.maxTokens,
+        messages: opts.messages,
+      };
+      if (opts.variant) payload.variant = opts.variant;
+      if (!this.send(payload)) {
+        finish(new Error('Remote lmx-engine is not running'));
+      }
+    });
+  }
+
+  stop(): void {
+    const ch = this.child;
+    if (!ch) return;
+    this.closed = true;
+    try { this.send({ type: 'unload' }); } catch {}
+    try { this.send({ type: 'shutdown' }); } catch {}
+    try { ch.stdin?.end(); } catch {}
+    this.child = null;
+    setTimeout(() => {
+      try { if (ch.exitCode === null) ch.kill(); } catch {}
+    }, 500);
+  }
 }
 
 interface DelegateTaskInternal extends DelegateTaskView {
@@ -448,6 +683,9 @@ export class DeviceManager extends EventEmitter {
         hardware: { online: false },
         error: null,
         tunnel: null,
+        lmx: null,
+        lmxModel: null,
+        lmxVariant: null,
         download: null,
         dlCtrl: null,
       };
@@ -458,7 +696,7 @@ export class DeviceManager extends EventEmitter {
 
   private publicCatalog(): CatalogVariant[] {
     try {
-      return this.catalogFn().map(({ files: _files, ...rest }) => rest);
+      return this.catalogFn().map(({ files: _files, drafterFiles: _df, ...rest }) => rest);
     } catch {
       return [];
     }
@@ -616,6 +854,7 @@ export class DeviceManager extends EventEmitter {
             ssh: {
               user: String(input.ssh?.user ?? '').trim(),
               host: String(input.ssh?.host ?? '').trim(),
+              backend: input.ssh?.backend === 'lmx' ? 'lmx' : 'llama',
               interfaceAlias: String(input.ssh?.interfaceAlias ?? '').trim(),
               hostKeyAlias: String(input.ssh?.hostKeyAlias ?? '').trim(),
               mac: String(input.ssh?.mac ?? '').trim(),
@@ -625,6 +864,7 @@ export class DeviceManager extends EventEmitter {
               localPort: Number(input.ssh?.localPort) || nextPort(),
               remoteModelDir: String(input.ssh?.remoteModelDir ?? '$HOME/.local/share/ai-workbench/models').trim(),
               remoteLlamaBin: String(input.ssh?.remoteLlamaBin ?? 'llama-server').trim(),
+              remoteLmxBin: String(input.ssh?.remoteLmxBin ?? DEFAULT_LMX_BIN).trim() || DEFAULT_LMX_BIN,
               remoteLdPath: String(input.ssh?.remoteLdPath ?? '').trim(),
             },
           }
@@ -908,7 +1148,14 @@ export class DeviceManager extends EventEmitter {
     if (dirty) this.saveToDisk();
 
     if (r.status !== 'downloading') {
-      if (runningModel) {
+      if (ssh.backend === 'lmx') {
+        if (r.lmx?.alive && r.loadedModel) {
+          r.status = 'loaded';
+        } else {
+          r.loadedModel = null;
+          r.status = 'idle';
+        }
+      } else if (runningModel) {
         r.loadedModel = runningModel;
         if (r.tunnel && !r.tunnel.killed) {
           r.status = 'loaded';
@@ -987,6 +1234,7 @@ export class DeviceManager extends EventEmitter {
     const ssh = d.ssh!;
     const baseDir = (ssh.remoteModelDir || '$HOME/.local/share/ai-workbench/models').replace(/\/+$/, '');
     const remoteDir = `${baseDir}/${entry.model}/${entry.dir}`;
+    const turboDir = `${baseDir}/${entry.model}/turbo`;
     const signal = ctrl.abort.signal;
 
     const localReady = (f: CatalogFileSpec): boolean => {
@@ -998,14 +1246,25 @@ export class DeviceManager extends EventEmitter {
       }
     };
 
-    const needsInternet = entry.files.some((f) => !localReady(f));
-    const sizeChecks = entry.files.map((f) => {
-      const fin = `${remoteDir}/${f.name}`;
+    const jobs: Array<{ f: CatalogFileSpec; dir: string }> = entry.files.map((f) => ({ f, dir: remoteDir }));
+    if (ssh.backend === 'lmx' && d.turbo !== false && entry.drafterFiles?.length) {
+      for (const df of entry.drafterFiles) jobs.push({ f: df, dir: turboDir });
+    }
+    const grandTotal = jobs.reduce((sum, j) => sum + j.f.bytes, 0);
+    if (r.download) {
+      r.download.totalBytes = grandTotal;
+      r.download.fileCount = jobs.length;
+    }
+
+    const dirs = Array.from(new Set(jobs.map((j) => j.dir)));
+    const needsInternet = jobs.some((j) => !localReady(j.f));
+    const sizeChecks = jobs.map((j, idx) => {
+      const fin = `${j.dir}/${j.f.name}`;
       const part = `${fin}.part`;
-      return `echo "SZ:${f.name}:$(stat -c %s ${shPath(fin)} 2>/dev/null || echo -1):$(stat -c %s ${shPath(part)} 2>/dev/null || echo 0)"`;
+      return `echo "SZ:${idx}:$(stat -c %s ${shPath(fin)} 2>/dev/null || echo -1):$(stat -c %s ${shPath(part)} 2>/dev/null || echo 0)"`;
     });
     const prepCmd = [
-      `mkdir -p ${shPath(remoteDir)}`,
+      ...dirs.map((dir) => `mkdir -p ${shPath(dir)}`),
       needsInternet
         ? 'if command -v curl >/dev/null 2>&1 && curl -fsI --connect-timeout 5 https://huggingface.co >/dev/null 2>&1; then echo "HF_OK"; else echo "HF_NO"; fi'
         : 'echo "HF_SKIP"',
@@ -1019,7 +1278,7 @@ export class DeviceManager extends EventEmitter {
     const updateProgress = (doneBytes: number, method: 'lan' | 'hf' | 'relay', fileIndex: number, fileName: string, force = false) => {
       if (!r.download || signal.aborted) return;
       const now = Date.now();
-      const clamped = Math.max(0, Math.min(doneBytes, entry.totalBytes));
+      const clamped = Math.max(0, Math.min(doneBytes, grandTotal));
       if (clamped >= lastDone) {
         speedBytes += clamped - lastDone;
       } else {
@@ -1055,18 +1314,20 @@ export class DeviceManager extends EventEmitter {
       }
 
       const remoteCanHf = prep.stdout.includes('HF_OK');
-      const existing = new Map<string, { finalSize: number; partSize: number }>();
+      const existing = new Map<number, { finalSize: number; partSize: number }>();
       for (const line of prep.stdout.split(/\r?\n/)) {
         if (!line.startsWith('SZ:')) continue;
         const parts = line.split(':');
         if (parts.length >= 4) {
-          const partSize = Number(parts.pop());
-          const finalSize = Number(parts.pop());
-          const name = parts.slice(1).join(':');
-          existing.set(name, {
-            finalSize: Number.isFinite(finalSize) ? finalSize : -1,
-            partSize: Number.isFinite(partSize) ? partSize : 0,
-          });
+          const idx = Number(parts[1]);
+          const finalSize = Number(parts[2]);
+          const partSize = Number(parts[3]);
+          if (Number.isFinite(idx)) {
+            existing.set(idx, {
+              finalSize: Number.isFinite(finalSize) ? finalSize : -1,
+              partSize: Number.isFinite(partSize) ? partSize : 0,
+            });
+          }
         }
       }
 
@@ -1077,12 +1338,12 @@ export class DeviceManager extends EventEmitter {
       }
 
       let baseDone = 0;
-      for (let i = 0; i < entry.files.length; i += 1) {
+      for (let i = 0; i < jobs.length; i += 1) {
         if (signal.aborted) return;
-        const f = entry.files[i];
-        const finalPath = `${remoteDir}/${f.name}`;
+        const { f, dir } = jobs[i];
+        const finalPath = `${dir}/${f.name}`;
         const partPath = `${finalPath}.part`;
-        const info = existing.get(f.name) ?? { finalSize: -1, partSize: 0 };
+        const info = existing.get(i) ?? { finalSize: -1, partSize: 0 };
 
         if (info.finalSize === f.bytes) {
           baseDone += f.bytes;
@@ -1426,6 +1687,11 @@ export class DeviceManager extends EventEmitter {
     }
     const matched = r.availableModels.find((m) => m.id === chosen || m.path === chosen);
     const remoteModelPath = matched?.path ?? (chosen.startsWith('/') ? chosen : `${ssh.remoteModelDir}/${chosen}`);
+
+    if (ssh.backend === 'lmx') {
+      return this.loadDeviceLmx(d, r, matched?.id ?? path.posix.basename(chosen), remoteModelPath);
+    }
+
     const binDir = ssh.remoteLlamaBin.endsWith('llama-server')
       ? ssh.remoteLlamaBin
       : ssh.remoteLlamaBin.includes('/') ? `${ssh.remoteLlamaBin}/llama-server` : ssh.remoteLlamaBin;
@@ -1471,6 +1737,110 @@ export class DeviceManager extends EventEmitter {
     return { ok: true, snapshot: this.snapshot() };
   }
 
+  private async loadDeviceLmx(
+    d: DeviceRecord,
+    r: RuntimeEntry,
+    displayModel: string,
+    remoteModelPath: string,
+  ): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot }> {
+    const ssh = d.ssh!;
+    const baseDir = (ssh.remoteModelDir || '$HOME/.local/share/ai-workbench/models').replace(/\/+$/, '');
+    const ownId = `own--${slugify(path.posix.basename(displayModel, '.gguf'))}`;
+
+    // Resolve <model>/<variant> if already in LMX_MODELS layout, otherwise create own--<slug>/place.json
+    const resolveCmd = [
+      `BASE=$(readlink -f ${shPath(baseDir)} 2>/dev/null || echo ${shPath(baseDir)})`,
+      `MP=$(readlink -f ${shPath(remoteModelPath)} 2>/dev/null || echo ${shPath(remoteModelPath)})`,
+      'if [ ! -f "$MP" ]; then echo "MODEL_NOT_FOUND:$MP" >&2; exit 2; fi',
+      'REL="${MP#"$BASE"/}"',
+      'if [ "$REL" != "$MP" ]; then',
+      '  IFS="/" read -r P1 P2 P3 <<< "$REL"',
+      '  if [ -n "$P1" ] && [ -n "$P2" ] && [ -n "$P3" ]; then echo "SPEC:$P1:$P2"; exit 0; fi',
+      'fi',
+      `mkdir -p "$BASE/${ownId}"`,
+      `printf '{"file":"%s"}\n' "$MP" > "$BASE/${ownId}/place.json"`,
+      `echo "SPEC:${ownId}:"`,
+    ].join('\n');
+
+    const resolved = await runSshCommand(ssh, resolveCmd, 15_000);
+    if (resolved.updatedHost && ssh.host !== resolved.updatedHost) {
+      ssh.host = resolved.updatedHost;
+      this.saveToDisk();
+    }
+    if (!resolved.ok) {
+      r.status = 'error';
+      r.loadedModel = null;
+      r.error = (resolved.stderr || resolved.stdout || 'Failed to prepare model for lmx-engine').trim().slice(0, 260);
+      this.notify();
+      return { ok: false, error: r.error, snapshot: this.snapshot() };
+    }
+
+    const specLine = resolved.stdout.split(/\r?\n/).find((l) => l.startsWith('SPEC:')) ?? '';
+    const [, lmxModel = ownId, lmxVariant = ''] = specLine.split(':');
+
+    if (r.lmx) {
+      r.lmx.stop();
+      r.lmx = null;
+    }
+
+    // Stop any llama-server holding the remote GPU
+    await runSshCommand(ssh, `pkill -f "[l]lama-server.*--port[= ]${ssh.remotePort}\\b" 2>/dev/null || true`, 8000);
+
+    const { target, updatedHost } = await resolveSshTarget(ssh);
+    if (updatedHost && ssh.host !== updatedHost) {
+      ssh.host = updatedHost;
+      this.saveToDisk();
+    }
+
+    const client = new LmxRemoteClient();
+    r.lmx = client;
+    client.on('closed', () => {
+      if (r.lmx === client) {
+        r.lmx = null;
+        r.lmxModel = null;
+        r.lmxVariant = null;
+        if (r.status === 'loaded' || r.status === 'busy') {
+          r.status = 'offline';
+          r.loadedModel = null;
+          this.notify();
+        }
+      }
+    });
+
+    try {
+      await client.start(ssh, target);
+      const loadReq: Record<string, unknown> = {
+        type: 'load',
+        model: lmxModel,
+        context: d.ctxSize,
+        turbo: d.turbo !== false,
+      };
+      if (lmxVariant) loadReq.variant = lmxVariant;
+      const state = await client.request(loadReq, ['model_state'], 180_000);
+      if (!state.loaded) {
+        throw new Error(client.recentLog || 'Remote lmx-engine did not load the model');
+      }
+      r.lmxModel = lmxModel;
+      r.lmxVariant = lmxVariant || null;
+      r.loadedModel = displayModel;
+      r.status = 'loaded';
+      r.error = null;
+      this.notify();
+      void this.refreshHardwareQuiet(d, r);
+      return { ok: true, snapshot: this.snapshot() };
+    } catch (err) {
+      client.stop();
+      if (r.lmx === client) r.lmx = null;
+      r.lmxModel = null;
+      r.lmxVariant = null;
+      r.loadedModel = null;
+      r.status = 'error';
+      r.error = (err instanceof Error ? err.message : String(err)).slice(0, 280);
+      this.notify();
+      return { ok: false, error: r.error, snapshot: this.snapshot() };
+    }
+  }
+
   private async refreshHardwareQuiet(d: DeviceRecord, r: RuntimeEntry): Promise<void> {
     if (d.type !== 'ssh' || !d.ssh) return;
     const out = await runSshCommand(
@@ -1502,13 +1872,23 @@ export class DeviceManager extends EventEmitter {
     for (const t of this.tasks.values()) {
       if (t.deviceId === id && t.status === 'running') t.abort.abort();
     }
+    if (r.lmx) {
+      const cli = r.lmx;
+      r.lmx = null;
+      r.lmxModel = null;
+      r.lmxVariant = null;
+      cli.stop();
+    }
     if (r.tunnel) {
       const ch = r.tunnel;
       r.tunnel = null;
       try { ch.kill(); } catch {}
     }
     if (d.type === 'ssh' && d.ssh) {
-      await runSshCommand(d.ssh, `pkill -f "llama-server.*--port[= ]${d.ssh.remotePort}\\b" 2>/dev/null || true`, 10_000);
+      const killCmd = d.ssh.backend === 'lmx'
+        ? 'pkill -f "[l]mx-engine serve" 2>/dev/null || true'
+        : `pkill -f "[l]lama-server.*--port[= ]${d.ssh.remotePort}\\b" 2>/dev/null || true`;
+      await runSshCommand(d.ssh, killCmd, 10_000);
       void this.refreshHardwareQuiet(d, r);
     }
     r.loadedModel = null;
@@ -1576,11 +1956,14 @@ export class DeviceManager extends EventEmitter {
       { role: 'user', content: prompt },
     ];
 
+    const maxTok = maxTokens && maxTokens > 0 ? Math.min(maxTokens, 8192) : 2048;
+    const useLmx = d.type === 'ssh' && d.ssh?.backend === 'lmx' && r.lmx?.alive && r.lmxModel;
+
     const body = JSON.stringify({
       model,
       messages,
       temperature: 0.4,
-      max_tokens: maxTokens && maxTokens > 0 ? Math.min(maxTokens, 8192) : 2048,
+      max_tokens: maxTok,
       stream: false,
     });
 
@@ -1599,20 +1982,36 @@ export class DeviceManager extends EventEmitter {
 
     task.promise = (async () => {
       try {
-        const res = await httpJson(`${ep.baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: ep.headers,
-          body,
-          timeoutMs: 240_000,
-          signal: abort.signal,
-        });
-        if (res.status < 200 || res.status >= 300) {
-          throw new Error(`HTTP ${res.status}: ${res.body.slice(0, 240)}`);
+        if (useLmx && r.lmx && r.lmxModel) {
+          const out = await r.lmx.generate(
+            {
+              model: r.lmxModel,
+              variant: r.lmxVariant,
+              context: d.ctxSize,
+              turbo: d.turbo !== false,
+              maxTokens: maxTok,
+              messages,
+            },
+            abort.signal,
+            240_000,
+          );
+          task.output = out.text;
+        } else {
+          const res = await httpJson(`${ep.baseUrl}/chat/completions`, {
+            method: 'POST',
+            headers: ep.headers,
+            body,
+            timeoutMs: 240_000,
+            signal: abort.signal,
+          });
+          if (res.status < 200 || res.status >= 300) {
+            throw new Error(`HTTP ${res.status}: ${res.body.slice(0, 240)}`);
+          }
+          const j = res.json as { choices?: Array<{ message?: { content?: string; reasoning_content?: string } }> } | null;
+          const msg = j?.choices?.[0]?.message;
+          const content = (msg?.content ?? '').trim() || (msg?.reasoning_content ?? '').trim();
+          task.output = content || '(empty response)';
         }
-        const j = res.json as { choices?: Array<{ message?: { content?: string; reasoning_content?: string } }> } | null;
-        const msg = j?.choices?.[0]?.message;
-        const content = (msg?.content ?? '').trim() || (msg?.reasoning_content ?? '').trim();
-        task.output = content || '(empty response)';
         task.status = 'done';
         task.finishedAt = Date.now();
       } catch (e) {
@@ -1758,6 +2157,10 @@ export class DeviceManager extends EventEmitter {
         try { r.dlCtrl.req?.destroy(); } catch {}
         try { r.dlCtrl.proc?.kill(); } catch {}
         r.dlCtrl = null;
+      }
+      if (r.lmx) {
+        r.lmx.stop();
+        r.lmx = null;
       }
       if (r.tunnel) {
         try { r.tunnel.kill(); } catch {}
