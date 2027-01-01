@@ -11,6 +11,9 @@ export interface SshDeviceConfig {
   host: string;
   interfaceAlias?: string;
   hostKeyAlias?: string;
+  mac?: string;
+  identityFile?: string;
+  knownHostsFile?: string;
   remotePort: number;
   localPort: number;
   remoteModelDir: string;
@@ -35,6 +38,7 @@ export interface DeviceRecord {
   ramGb: number;
   selectedModel: string;
   ctxSize: number;
+  turbo?: boolean;
   ssh?: SshDeviceConfig;
   http?: HttpDeviceConfig;
 }
@@ -43,6 +47,8 @@ export interface RemoteModelInfo {
   id: string;
   sizeGb?: number;
   path?: string;
+  vision?: boolean;
+  turbo?: boolean;
 }
 
 export interface DeviceHardware {
@@ -52,6 +58,9 @@ export interface DeviceHardware {
   vramTotalGb?: number;
   ramUsedGb?: number;
   ramTotalGb?: number;
+  hasMmproj?: boolean;
+  mmprojPath?: string;
+  draftPath?: string;
   lastChecked?: number;
 }
 
@@ -114,6 +123,67 @@ export interface ToolResult {
 }
 
 const DISTRAGENT_CONFIG = path.join(os.homedir(), 'Distragent', 'data', 'cluster-config.json');
+const DISTRAGENT_WORK_DIRS = [
+  path.join(os.homedir(), 'Documents', 'Codex', '2026-12-25', 'so-here-s-what-i-ve-2', 'work'),
+  path.join(os.homedir(), 'Distragent', 'work'),
+];
+
+function findDistragentSshFiles(): { identityFile?: string; knownHostsFile?: string } {
+  for (const dir of DISTRAGENT_WORK_DIRS) {
+    const key = path.join(dir, 'workbench-ssh');
+    const kh = path.join(dir, 'workbench-known-hosts');
+    if (fs.existsSync(key)) {
+      return { identityFile: key, knownHostsFile: fs.existsSync(kh) ? kh : undefined };
+    }
+  }
+  return {};
+}
+
+function readDistragentMacs(): Map<string, string> {
+  const out = new Map<string, string>();
+  try {
+    if (!fs.existsSync(DISTRAGENT_CONFIG)) return out;
+    const raw = JSON.parse(fs.readFileSync(DISTRAGENT_CONFIG, 'utf8')) as { devices?: Array<Record<string, any>> };
+    for (const d of raw.devices ?? []) {
+      if (d?.id && d?.ssh?.mac) out.set(String(d.id), String(d.ssh.mac));
+    }
+  } catch {}
+  return out;
+}
+
+function runPs(script: string, timeoutMs = 6000): Promise<string> {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') { resolve(''); return; }
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+    let out = '';
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(out.trim());
+    };
+    const timer = setTimeout(() => { try { child.kill(); } catch {} finish(); }, timeoutMs);
+    child.stdout.on('data', (d: Buffer) => { out += d.toString('utf8'); });
+    child.on('error', finish);
+    child.on('close', finish);
+  });
+}
+
+async function resolveEthernetIfIndex(alias: string): Promise<string> {
+  const clean = alias.trim();
+  if (!clean || /^\d+$/.test(clean) || process.platform !== 'win32') return clean;
+  const idx = await runPs(`$a = Get-NetAdapter -Name '${clean.replace(/'/g, "''")}' -ErrorAction SilentlyContinue | Select-Object -First 1; if ($a) { Write-Output $a.ifIndex }`);
+  return /^\d+$/.test(idx) ? idx : clean;
+}
+
+async function resolveMacIp(mac: string): Promise<string | null> {
+  const clean = mac.trim();
+  if (!clean || process.platform !== 'win32') return null;
+  const norm = clean.replace(/:/g, '-').toUpperCase();
+  const out = await runPs(`Get-NetNeighbor -AddressFamily IPv4 -LinkLayerAddress '${norm.replace(/'/g, "''")}' -ErrorAction SilentlyContinue | Where-Object { $_.State -in 'Permanent','Reachable','Stale','Delay','Probe' } | Select-Object -First 1 -ExpandProperty IPAddress`);
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(out) ? out : null;
+}
 
 function slugify(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || `dev-${Date.now().toString(36)}`;
@@ -123,31 +193,51 @@ function shQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
-function sshTarget(ssh: SshDeviceConfig): string {
+async function resolveSshTarget(ssh: SshDeviceConfig): Promise<{ target: string; updatedHost?: string }> {
   let host = ssh.host.trim();
-  if (host.includes(':') && !host.includes('%') && ssh.interfaceAlias?.trim()) {
-    host = `${host}%${ssh.interfaceAlias.trim()}`;
+  let updatedHost: string | undefined;
+  if (ssh.mac?.trim()) {
+    const liveIp = await resolveMacIp(ssh.mac);
+    if (liveIp && liveIp !== host) {
+      host = liveIp;
+      updatedHost = liveIp;
+    }
   }
-  return `${ssh.user.trim()}@${host}`;
+  if (host.includes(':') && !host.includes('%') && ssh.interfaceAlias?.trim()) {
+    const scope = await resolveEthernetIfIndex(ssh.interfaceAlias);
+    host = `${host}%${scope}`;
+  }
+  return { target: `${ssh.user.trim()}@${host}`, updatedHost };
 }
 
 function sshBaseArgs(ssh: SshDeviceConfig): string[] {
-  const args = [
+  const fallback = ssh.hostKeyAlias?.startsWith('workbench-') ? findDistragentSshFiles() : {};
+  const idFile = ssh.identityFile?.trim() || fallback.identityFile;
+  const khFile = ssh.knownHostsFile?.trim() || fallback.knownHostsFile;
+  const args: string[] = [];
+  if (idFile && fs.existsSync(idFile)) {
+    args.push('-i', idFile);
+  }
+  if (khFile) {
+    args.push('-o', `UserKnownHostsFile=${khFile}`);
+  }
+  args.push(
     '-o', 'BatchMode=yes',
     '-o', 'ConnectTimeout=8',
     '-o', 'StrictHostKeyChecking=accept-new',
     '-o', 'ServerAliveInterval=15',
     '-o', 'ServerAliveCountMax=3',
-  ];
+  );
   if (ssh.hostKeyAlias?.trim()) {
     args.push('-o', `HostKeyAlias=${ssh.hostKeyAlias.trim()}`);
   }
   return args;
 }
 
-function runSshCommand(ssh: SshDeviceConfig, remoteCmd: string, timeoutMs = 20_000): Promise<{ ok: boolean; code: number; stdout: string; stderr: string }> {
+async function runSshCommand(ssh: SshDeviceConfig, remoteCmd: string, timeoutMs = 20_000): Promise<{ ok: boolean; code: number; stdout: string; stderr: string; updatedHost?: string }> {
+  const { target, updatedHost } = await resolveSshTarget(ssh);
   return new Promise((resolve) => {
-    const args = [...sshBaseArgs(ssh), sshTarget(ssh), remoteCmd];
+    const args = [...sshBaseArgs(ssh), '-T', target, remoteCmd];
     const child = spawn('ssh', args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
     let stdout = '';
     let stderr = '';
@@ -156,7 +246,7 @@ function runSshCommand(ssh: SshDeviceConfig, remoteCmd: string, timeoutMs = 20_0
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ ok, code, stdout, stderr });
+      resolve({ ok, code, stdout, stderr, updatedHost });
     };
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
@@ -177,7 +267,7 @@ function httpJson(
     let parsed: URL;
     try {
       parsed = new URL(urlStr);
-    } catch (e) {
+    } catch {
       reject(new Error(`Invalid URL: ${urlStr}`));
       return;
     }
@@ -197,14 +287,9 @@ function httpJson(
         resolve({ status: res.statusCode ?? 0, body, json });
       });
     });
-    const onAbort = () => {
-      req.destroy(new Error('Aborted'));
-    };
+    const onAbort = () => req.destroy(new Error('Aborted'));
     if (opts.signal) {
-      if (opts.signal.aborted) {
-        req.destroy(new Error('Aborted'));
-        return;
-      }
+      if (opts.signal.aborted) { req.destroy(new Error('Aborted')); return; }
       opts.signal.addEventListener('abort', onAbort, { once: true });
     }
     req.on('timeout', () => req.destroy(new Error('Request timed out')));
@@ -212,9 +297,7 @@ function httpJson(
       opts.signal?.removeEventListener('abort', onAbort);
       reject(err);
     });
-    req.on('close', () => {
-      opts.signal?.removeEventListener('abort', onAbort);
-    });
+    req.on('close', () => opts.signal?.removeEventListener('abort', onAbort));
     if (opts.body !== undefined) req.write(opts.body);
     req.end();
   });
@@ -233,6 +316,7 @@ export class DeviceManager extends EventEmitter {
   private rt = new Map<string, RuntimeEntry>();
   private tasks = new Map<string, DelegateTaskInternal>();
   private nextTask = 1;
+  private autoProbed = false;
 
   constructor(userDataDir: string) {
     super();
@@ -275,7 +359,22 @@ export class DeviceManager extends EventEmitter {
     if (cfg) {
       this.enabled = cfg.enabled;
       this.devices = cfg.devices;
-      for (const d of this.devices) this.ensureRuntime(d.id);
+      // Auto-heal Distragent-imported SSH devices missing key/known_hosts/MAC
+      const sshFiles = findDistragentSshFiles();
+      const macs = readDistragentMacs();
+      let healed = false;
+      for (const d of this.devices) {
+        if (d.turbo === undefined) { d.turbo = true; healed = true; }
+        if (d.type === 'ssh' && d.ssh) {
+          if (!d.ssh.mac && macs.has(d.id)) { d.ssh.mac = macs.get(d.id); healed = true; }
+          if (d.ssh.hostKeyAlias?.startsWith('workbench-')) {
+            if (!d.ssh.identityFile && sshFiles.identityFile) { d.ssh.identityFile = sshFiles.identityFile; healed = true; }
+            if (!d.ssh.knownHostsFile && sshFiles.knownHostsFile) { d.ssh.knownHostsFile = sshFiles.knownHostsFile; healed = true; }
+          }
+        }
+        this.ensureRuntime(d.id);
+      }
+      if (healed) this.saveToDisk();
     }
   }
 
@@ -313,7 +412,13 @@ export class DeviceManager extends EventEmitter {
     };
   }
 
-  snapshot(): DevicesSnapshot {
+  snapshot(triggerAutoProbe = false): DevicesSnapshot {
+    if (triggerAutoProbe && this.enabled && !this.autoProbed && this.devices.length > 0) {
+      this.autoProbed = true;
+      for (const d of this.devices) {
+        void this.probeDevice(d.id);
+      }
+    }
     const allTasks = Array.from(this.tasks.values()).slice(-24).map((t) => this.taskView(t));
     const list: DeviceView[] = this.devices.map((d) => {
       const r = this.ensureRuntime(d.id);
@@ -344,6 +449,12 @@ export class DeviceManager extends EventEmitter {
   setEnabled(on: boolean): DevicesSnapshot {
     this.enabled = Boolean(on);
     this.saveToDisk();
+    if (this.enabled) {
+      for (const d of this.devices) {
+        const r = this.ensureRuntime(d.id);
+        if (!r.hardware.lastChecked) void this.probeDevice(d.id);
+      }
+    }
     this.notify();
     return this.snapshot();
   }
@@ -373,6 +484,7 @@ export class DeviceManager extends EventEmitter {
       ramGb: Number(input.ramGb) || 0,
       selectedModel: String(input.selectedModel ?? '').trim(),
       ctxSize: Math.max(4096, Number(input.ctxSize) || 32768),
+      turbo: input.turbo !== false,
       ...(type === 'ssh'
         ? {
             ssh: {
@@ -380,6 +492,9 @@ export class DeviceManager extends EventEmitter {
               host: String(input.ssh?.host ?? '').trim(),
               interfaceAlias: String(input.ssh?.interfaceAlias ?? '').trim(),
               hostKeyAlias: String(input.ssh?.hostKeyAlias ?? '').trim(),
+              mac: String(input.ssh?.mac ?? '').trim(),
+              identityFile: String(input.ssh?.identityFile ?? '').trim(),
+              knownHostsFile: String(input.ssh?.knownHostsFile ?? '').trim(),
               remotePort: Number(input.ssh?.remotePort) || 8080,
               localPort: Number(input.ssh?.localPort) || nextPort(),
               remoteModelDir: String(input.ssh?.remoteModelDir ?? '$HOME/.local/share/ai-workbench/models').trim(),
@@ -426,11 +541,23 @@ export class DeviceManager extends EventEmitter {
     try {
       const raw = JSON.parse(fs.readFileSync(DISTRAGENT_CONFIG, 'utf8')) as { devices?: Array<Record<string, any>> };
       const list = Array.isArray(raw.devices) ? raw.devices : [];
+      const sshFiles = findDistragentSshFiles();
       let imported = 0;
+      let updated = 0;
       for (const d of list) {
         if (!d || d.type === 'local') continue;
         const id = String(d.id || slugify(String(d.name || 'device')));
-        if (this.devices.some((x) => x.id === id)) continue;
+        const existing = this.devices.find((x) => x.id === id);
+        if (existing) {
+          if (existing.type === 'ssh' && existing.ssh) {
+            let changed = false;
+            if (!existing.ssh.mac && d.ssh?.mac) { existing.ssh.mac = String(d.ssh.mac); changed = true; }
+            if (!existing.ssh.identityFile && sshFiles.identityFile) { existing.ssh.identityFile = sshFiles.identityFile; changed = true; }
+            if (!existing.ssh.knownHostsFile && sshFiles.knownHostsFile) { existing.ssh.knownHostsFile = sshFiles.knownHostsFile; changed = true; }
+            if (changed) updated += 1;
+          }
+          continue;
+        }
         const isHttp = d.type === 'http' || d.type === 'openai';
         const caps = Array.isArray(d.capabilities) ? d.capabilities.map(String) : [];
         const rec: DeviceRecord = {
@@ -445,6 +572,7 @@ export class DeviceManager extends EventEmitter {
           ramGb: Number(d.ramGb) || 0,
           selectedModel: String(d.assignment?.customModelPath || d.assignment?.modelId || ''),
           ctxSize: Number(d.assignment?.ctxSize) || 32768,
+          turbo: true,
           ...(isHttp
             ? {
                 http: {
@@ -458,6 +586,9 @@ export class DeviceManager extends EventEmitter {
                   host: String(d.ssh?.host || d.host || ''),
                   interfaceAlias: String(d.ssh?.interfaceAlias || ''),
                   hostKeyAlias: String(d.ssh?.hostKeyAlias || ''),
+                  mac: String(d.ssh?.mac || ''),
+                  identityFile: sshFiles.identityFile || '',
+                  knownHostsFile: sshFiles.knownHostsFile || '',
                   remotePort: Number(d.ssh?.remotePort) || 8080,
                   localPort: Number(d.port) || 18081 + imported,
                   remoteModelDir: String(d.ssh?.remoteModelDir || '$HOME/.local/share/ai-workbench/models'),
@@ -470,12 +601,13 @@ export class DeviceManager extends EventEmitter {
         this.ensureRuntime(id);
         imported += 1;
       }
-      if (imported > 0) {
+      if (imported > 0 || updated > 0) {
         this.enabled = true;
         this.saveToDisk();
         this.notify();
+        for (const d of this.devices) void this.probeDevice(d.id);
       }
-      return { ok: true, imported, snapshot: this.snapshot() };
+      return { ok: true, imported: imported + updated, snapshot: this.snapshot() };
     } catch (e) {
       return { ok: false, imported: 0, error: String(e), snapshot: this.snapshot() };
     }
@@ -530,7 +662,6 @@ export class DeviceManager extends EventEmitter {
       }
     }
 
-    // SSH probe: GPU/VRAM, RAM, available .gguf models, running llama-server
     const ssh = d.ssh!;
     const modelDir = ssh.remoteModelDir || '$HOME/.local/share/ai-workbench/models';
     const cmd = [
@@ -545,6 +676,10 @@ export class DeviceManager extends EventEmitter {
     ].join('; ');
 
     const out = await runSshCommand(ssh, cmd, 15_000);
+    if (out.updatedHost && ssh.host !== out.updatedHost) {
+      ssh.host = out.updatedHost;
+      this.saveToDisk();
+    }
     if (!out.ok) {
       r.hardware = { ...r.hardware, online: false, lastChecked: Date.now() };
       if (r.status !== 'loaded') r.status = 'offline';
@@ -581,7 +716,9 @@ export class DeviceManager extends EventEmitter {
     }
 
     const modelsRaw = section('MODELS');
-    const models: RemoteModelInfo[] = [];
+    let mmprojPath: string | undefined;
+    let draftPath: string | undefined;
+    const rawModels: RemoteModelInfo[] = [];
     for (const line of modelsRaw.split(/\r?\n/)) {
       const tab = line.indexOf('\t');
       if (tab < 0) continue;
@@ -589,13 +726,26 @@ export class DeviceManager extends EventEmitter {
       const fullPath = line.slice(tab + 1).trim();
       if (!fullPath) continue;
       const base = path.posix.basename(fullPath);
-      if (/mmproj/i.test(base)) continue;
-      models.push({
+      if (/mmproj/i.test(base)) {
+        mmprojPath = fullPath;
+        continue;
+      }
+      if (/draft|eagle|turbo/i.test(base) && bytes < 1.5e9) {
+        draftPath = fullPath;
+        continue;
+      }
+      if (/-0000[2-9]-of-|-000[1-9]\d-of-/i.test(base)) continue;
+      rawModels.push({
         id: base,
         path: fullPath,
         sizeGb: Number.isFinite(bytes) ? Math.round((bytes / 1e9) * 10) / 10 : undefined,
       });
     }
+    const models = rawModels.map((m) => ({
+      ...m,
+      vision: Boolean(mmprojPath && /vision|vl|qwen3\.5|gemma4/i.test(m.id)),
+      turbo: Boolean(draftPath),
+    }));
 
     const runningLine = section('RUNNING');
     let runningModel: string | null = null;
@@ -612,6 +762,9 @@ export class DeviceManager extends EventEmitter {
       vramTotalGb,
       ramUsedGb,
       ramTotalGb,
+      hasMmproj: Boolean(mmprojPath),
+      mmprojPath,
+      draftPath,
       lastChecked: Date.now(),
     };
     let dirty = false;
@@ -619,7 +772,6 @@ export class DeviceManager extends EventEmitter {
     if (vramTotalGb && !d.vramGb) { d.vramGb = Math.round(vramTotalGb); dirty = true; }
     if (ramTotalGb && !d.ramGb) { d.ramGb = Math.round(ramTotalGb); dirty = true; }
     if (models.length > 0 && (!d.selectedModel || !models.some((m) => m.id === d.selectedModel || m.path === d.selectedModel))) {
-      // Try matching substring against existing selectedModel (e.g. Distragent modelId)
       const fuzzy = d.selectedModel
         ? models.find((m) => m.id.toLowerCase().includes(d.selectedModel.toLowerCase().split('-')[0]))
         : undefined;
@@ -633,8 +785,7 @@ export class DeviceManager extends EventEmitter {
       if (r.tunnel && !r.tunnel.killed) {
         r.status = 'loaded';
       } else {
-        // Ensure tunnel is open if remote worker is already running
-        this.openSshTunnel(d, r);
+        await this.openSshTunnel(d, r);
         const ok = await this.waitHealth(`http://127.0.0.1:${ssh.localPort}`, 5000);
         r.status = ok ? 'loaded' : 'idle';
       }
@@ -646,17 +797,22 @@ export class DeviceManager extends EventEmitter {
     return { ok: true, snapshot: this.snapshot() };
   }
 
-  private openSshTunnel(d: DeviceRecord, r: RuntimeEntry): void {
+  private async openSshTunnel(d: DeviceRecord, r: RuntimeEntry): Promise<void> {
     const ssh = d.ssh!;
     if (r.tunnel && !r.tunnel.killed) {
       try { r.tunnel.kill(); } catch {}
+    }
+    const { target, updatedHost } = await resolveSshTarget(ssh);
+    if (updatedHost && ssh.host !== updatedHost) {
+      ssh.host = updatedHost;
+      this.saveToDisk();
     }
     const args = [
       ...sshBaseArgs(ssh),
       '-o', 'ExitOnForwardFailure=yes',
       '-N',
       '-L', `127.0.0.1:${ssh.localPort}:127.0.0.1:${ssh.remotePort}`,
-      sshTarget(ssh),
+      target,
     ];
     const child = spawn('ssh', args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
     r.tunnel = child;
@@ -728,7 +884,6 @@ export class DeviceManager extends EventEmitter {
       }
     }
 
-    // SSH device manual load
     const ssh = d.ssh!;
     if (r.availableModels.length === 0) {
       await this.probeDevice(id);
@@ -747,13 +902,15 @@ export class DeviceManager extends EventEmitter {
       : ssh.remoteLlamaBin.includes('/') ? `${ssh.remoteLlamaBin}/llama-server` : ssh.remoteLlamaBin;
     const ldPrefix = ssh.remoteLdPath ? `LD_LIBRARY_PATH="${ssh.remoteLdPath}:$LD_LIBRARY_PATH" ` : '';
     const logPath = `/tmp/lmx-device-${slugify(d.id)}.log`;
+    const mmprojFlag = matched?.vision && r.hardware.mmprojPath ? ` --mmproj ${shQuote(r.hardware.mmprojPath)}` : '';
+    const draftFlag = d.turbo !== false && r.hardware.draftPath ? ` -md ${shQuote(r.hardware.draftPath)}` : '';
     const startCmd = [
       `pkill -f "llama-server.*--port[= ]${ssh.remotePort}\\b" 2>/dev/null || true`,
       'sleep 0.5',
       `MODEL_PATH=${remoteModelPath.startsWith('$HOME') ? `"${remoteModelPath}"` : shQuote(remoteModelPath)}`,
       'if [ ! -f "$MODEL_PATH" ]; then echo "MODEL_NOT_FOUND:$MODEL_PATH" >&2; exit 2; fi',
       `BIN_PATH=${binDir.startsWith('$HOME') ? `"${binDir}"` : shQuote(binDir)}`,
-      `nohup env ${ldPrefix}"$BIN_PATH" -m "$MODEL_PATH" --host 127.0.0.1 --port ${ssh.remotePort} --ctx-size ${d.ctxSize} -ngl 99 --flash-attn on --jinja --alias ${shQuote(d.id)} > ${shQuote(logPath)} 2>&1 < /dev/null &`,
+      `nohup env ${ldPrefix}"$BIN_PATH" -m "$MODEL_PATH"${mmprojFlag}${draftFlag} --host 127.0.0.1 --port ${ssh.remotePort} --ctx-size ${d.ctxSize} -ngl 99 --flash-attn on --jinja --alias ${shQuote(d.id)} > ${shQuote(logPath)} 2>&1 < /dev/null &`,
       'sleep 0.5',
     ].join('; ');
 
@@ -766,7 +923,7 @@ export class DeviceManager extends EventEmitter {
       return { ok: false, error: r.error, snapshot: this.snapshot() };
     }
 
-    this.openSshTunnel(d, r);
+    await this.openSshTunnel(d, r);
     const ready = await this.waitHealth(`http://127.0.0.1:${ssh.localPort}`, 90_000);
     if (!ready) {
       const tail = await runSshCommand(ssh, `tail -n 12 ${shQuote(logPath)} 2>/dev/null || true`, 8000);
@@ -781,7 +938,6 @@ export class DeviceManager extends EventEmitter {
     r.status = 'loaded';
     r.error = null;
     this.notify();
-    // Refresh VRAM readout in background
     void this.refreshHardwareQuiet(d, r);
     return { ok: true, snapshot: this.snapshot() };
   }
@@ -814,11 +970,8 @@ export class DeviceManager extends EventEmitter {
     const d = this.devices.find((x) => x.id === id);
     if (!d) return { ok: false, error: 'Device not found.', snapshot: this.snapshot() };
     const r = this.ensureRuntime(id);
-    // Abort any running tasks on this device
     for (const t of this.tasks.values()) {
-      if (t.deviceId === id && t.status === 'running') {
-        t.abort.abort();
-      }
+      if (t.deviceId === id && t.status === 'running') t.abort.abort();
     }
     if (r.tunnel) {
       const ch = r.tunnel;
@@ -836,7 +989,6 @@ export class DeviceManager extends EventEmitter {
     return { ok: true, snapshot: this.snapshot() };
   }
 
-  /** Compact prompt summary injected into lmx-engine only when Multi-Device mode is ON and >=1 device is loaded. */
   agentPromptSummary(): string {
     if (!this.enabled) return '';
     const ready = this.devices.filter((d) => {
@@ -862,7 +1014,6 @@ export class DeviceManager extends EventEmitter {
     if (!ready.length) return null;
     const q = (query ?? '').trim().toLowerCase();
     if (!q || q === 'auto' || q === 'any') {
-      // Pick the ready device with the fewest currently active tasks
       return ready.slice().sort((a, b) => this.activeCount(a.id) - this.activeCount(b.id))[0];
     }
     return (
@@ -888,12 +1039,13 @@ export class DeviceManager extends EventEmitter {
     const model = r.loadedModel || d.selectedModel || d.id;
     const id = `t${this.nextTask++}`;
     const abort = new AbortController();
-    const messages: Array<{ role: string; content: string }> = [];
-    messages.push({
-      role: 'system',
-      content: system?.trim() || `You are ${d.name} (${d.role}), a specialist remote agent assisting LocalMaxxer. Answer concisely, accurately, and directly.`,
-    });
-    messages.push({ role: 'user', content: prompt });
+    const messages: Array<{ role: string; content: string }> = [
+      {
+        role: 'system',
+        content: system?.trim() || `You are ${d.name} (${d.role}), a specialist remote agent assisting LocalMaxxer. Answer concisely, accurately, and directly.`,
+      },
+      { role: 'user', content: prompt },
+    ];
 
     const body = JSON.stringify({
       model,
@@ -954,11 +1106,7 @@ export class DeviceManager extends EventEmitter {
 
   async runDelegateTool(args: Record<string, string>): Promise<ToolResult> {
     if (!this.enabled) {
-      return {
-        ok: false,
-        title: 'Multi-Device mode is off',
-        text: 'Multi-Device mode is disabled in Settings → Devices.',
-      };
+      return { ok: false, title: 'Multi-Device mode is off', text: 'Multi-Device mode is disabled in Settings → Devices.' };
     }
     const action = String(args.action ?? (args.task ? 'wait' : args.prompt ? 'start' : 'list')).trim().toLowerCase();
 
@@ -1056,11 +1204,7 @@ export class DeviceManager extends EventEmitter {
       await Promise.race([task.promise, new Promise<void>((res) => setTimeout(res, timeoutSec * 1000))]);
       const secs = (((task.finishedAt ?? Date.now()) - task.startedAt) / 1000).toFixed(1);
       if (task.status === 'done') {
-        return {
-          ok: true,
-          title: `${d.name} answered (${secs}s)`,
-          text: `[${d.name} · ${task.model} · ${secs}s]\n${task.output}`,
-        };
+        return { ok: true, title: `${d.name} answered (${secs}s)`, text: `[${d.name} · ${task.model} · ${secs}s]\n${task.output}` };
       }
       if (task.status === 'error') {
         return { ok: false, title: `${d.name} failed`, text: task.error ?? 'Remote device error' };

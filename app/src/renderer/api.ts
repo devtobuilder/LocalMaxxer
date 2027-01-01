@@ -182,6 +182,9 @@ export interface SshDeviceConfig {
   host: string;
   interfaceAlias?: string;
   hostKeyAlias?: string;
+  mac?: string;
+  identityFile?: string;
+  knownHostsFile?: string;
   remotePort: number;
   localPort: number;
   remoteModelDir: string;
@@ -206,6 +209,7 @@ export interface DeviceRecord {
   ramGb: number;
   selectedModel: string;
   ctxSize: number;
+  turbo?: boolean;
   ssh?: SshDeviceConfig;
   http?: HttpDeviceConfig;
 }
@@ -214,6 +218,8 @@ export interface RemoteModelInfo {
   id: string;
   sizeGb?: number;
   path?: string;
+  vision?: boolean;
+  turbo?: boolean;
 }
 
 export interface DeviceHardware {
@@ -223,6 +229,9 @@ export interface DeviceHardware {
   vramTotalGb?: number;
   ramUsedGb?: number;
   ramTotalGb?: number;
+  hasMmproj?: boolean;
+  mmprojPath?: string;
+  draftPath?: string;
   lastChecked?: number;
 }
 

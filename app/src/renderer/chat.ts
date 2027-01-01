@@ -2168,6 +2168,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         loaded: !!lm,
       };
     },
+    catalogModels: () => ctx.plan.models,
     toast: (t) => toast(t),
     onChange: () => renderControls(),
   });

@@ -1355,7 +1355,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     downloads.on('state', (s) => toUI({ type: 'download', ...s }));
     devices().on('change', (s) => toUI({ type: 'devices_state', ...s }));
 
-    ipcMain.handle('lmx:devicesState', (e) => (fromOurUI(e.senderFrame?.url) ? devices().snapshot() : null));
+    ipcMain.handle('lmx:devicesState', (e) => (fromOurUI(e.senderFrame?.url) ? devices().snapshot(true) : null));
     ipcMain.handle('lmx:devicesEnabled', (e, on: unknown) => (fromOurUI(e.senderFrame?.url) ? devices().setEnabled(Boolean(on)) : null));
     ipcMain.handle('lmx:devicesSave', (e, rec: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !rec || typeof rec !== 'object') return null;

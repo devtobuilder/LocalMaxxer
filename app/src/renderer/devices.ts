@@ -1,24 +1,76 @@
 import { fmt, h, icon, PC } from './dom.js';
-import type { DeviceRecord, DevicesSnapshot, DeviceView } from './api.js';
+import { select, type Choice } from './select.js';
+import { faceOf } from './explore.js';
+import { ctxWord, faceName } from './facts.js';
+import type { DeviceRecord, DevicesSnapshot, DeviceView, ModelRec, RemoteModelInfo } from './api.js';
 
 export interface DevicesUiDeps {
   localSummary: () => { gpu: string; vram: string; ram: string; model: string; loaded: boolean };
+  catalogModels: () => ModelRec[];
   toast: (msg: string) => void;
   onChange: () => void;
 }
 
 const STATUS_LABEL: Record<string, string> = {
   offline: 'Offline',
-  idle: 'Unloaded',
+  idle: 'Off',
   loading: 'Loading…',
   loaded: 'Loaded',
   busy: 'Working…',
   error: 'Error',
 };
 
+function setRow(title: string, sub: string | null, control: HTMLElement | null): HTMLElement {
+  return h('div', { class: 'set-row' },
+    h('div', { class: 'set-text' },
+      h('div', { class: 'set-title' }, title),
+      sub ? h('div', { class: 'set-sub' }, sub) : null,
+    ),
+    control,
+  );
+}
+
+function pcItem(ic: string, title: string, sub: string): HTMLElement {
+  return h('div', { class: 'pc-item', title: `${title} · ${sub}` },
+    h('span', { class: 'pc-icon' }, icon(ic, 16)),
+    h('span', { class: 'pc-name' }, title),
+    h('span', { class: 'pc-sub' }, sub),
+  );
+}
+
+function memBar(label: string, usedGb: number | undefined, totalGb: number | undefined, note: string): HTMLElement {
+  const pct = usedGb !== undefined && totalGb ? Math.min(100, (100 * usedGb) / totalGb) : 0;
+  return h('div', { class: 'mem-row' },
+    h('div', { class: 'mem-top' },
+      h('span', { class: 'mem-label' }, label),
+      h('span', { class: 'mem-val' }, usedGb !== undefined ? `${fmt(usedGb, 1)} GB` : '—'),
+      totalGb ? h('span', { class: 'mem-of' }, `of ${fmt(totalGb, 1)} GB`) : null,
+    ),
+    h('div', { class: 'mem-bar' }, h('div', { class: 'mem-fill', style: { width: `${pct.toFixed(1)}%` } })),
+    h('div', { class: 'mem-note' }, note),
+  );
+}
+
+function formatRemoteModel(raw: string): { label: string; quant?: string; maker: string } {
+  const clean = raw.replace(/\.gguf$/i, '').replace(/-0000\d-of-0000\d$/i, '');
+  const qMatch = clean.match(/[-_]((?:UD-)?(?:IQ|Q)\d(?:_[A-Za-z0-9]+)*|MXFP\d|FP16|BF16|F16|q4|q5|q8)$/i);
+  const quant = qMatch ? qMatch[1].toUpperCase() : undefined;
+  const stem = quant ? clean.slice(0, -qMatch![0].length) : clean;
+  const label = stem
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b(qwen)(\d)/gi, '$1 $2')
+    .replace(/\b(deepseek)\s*v?(\d)/gi, 'DeepSeek V$2')
+    .replace(/\b(mimo)\b/gi, 'MiMo')
+    .replace(/\b(gemma)(\d)/gi, 'Gemma $2')
+    .replace(/\b(llama)(\d)/gi, 'Llama $2')
+    .replace(/\s+/g, ' ')
+    .trim() || raw;
+  return { label, quant, maker: faceName(raw.toLowerCase()) };
+}
+
 export function createDevicesSection(deps: DevicesUiDeps) {
   let snap: DevicesSnapshot = { enabled: false, devices: [], tasks: [], hasDistragent: false };
-  let busyIds = new Set<string>();
+  const busyIds = new Set<string>();
   let editing: (Partial<DeviceRecord> & { isNew?: boolean }) | null = null;
   let formType: 'ssh' | 'http' = 'ssh';
   const root = h('div', { class: 'dev-wrap' });
@@ -56,11 +108,15 @@ export function createDevicesSection(deps: DevicesUiDeps) {
         ramGb: 16,
         selectedModel: '',
         ctxSize: 32768,
+        turbo: true,
         ssh: {
           user: '',
           host: '',
           interfaceAlias: '',
           hostKeyAlias: '',
+          mac: '',
+          identityFile: '',
+          knownHostsFile: '',
           remotePort: 8080,
           localPort: 18081 + snap.devices.length,
           remoteModelDir: '$HOME/.local/share/ai-workbench/models',
@@ -79,22 +135,14 @@ export function createDevicesSection(deps: DevicesUiDeps) {
   function renderForm(): HTMLElement | null {
     if (!editing) return null;
     const d = editing;
-    const field = (label: string, el: HTMLElement, full = false) =>
-      h('label', { class: `dev-field ${full ? 'full' : ''}` }, h('span', { class: 'dev-label' }, label), el);
-    const inp = (val: string, ph: string, onSet: (v: string) => void, type = 'text') =>
-      h('input', {
-        class: 'dev-inp',
-        type,
-        value: val,
-        placeholder: ph,
-        oninput: (e: Event) => onSet((e.target as HTMLInputElement).value),
-      }) as HTMLInputElement;
-
     const ssh = (d.ssh ??= {
       user: '',
       host: '',
       interfaceAlias: '',
       hostKeyAlias: '',
+      mac: '',
+      identityFile: '',
+      knownHostsFile: '',
       remotePort: 8080,
       localPort: 18081 + snap.devices.length,
       remoteModelDir: '$HOME/.local/share/ai-workbench/models',
@@ -102,6 +150,15 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       remoteLdPath: '',
     });
     const httpCfg = (d.http ??= { baseUrl: 'http://192.168.1.50:8080/v1', apiKey: '' });
+
+    const inp = (val: string, ph: string, onSet: (v: string) => void, type = 'text') =>
+      h('input', {
+        class: 'dev-in',
+        type,
+        value: val,
+        placeholder: ph,
+        oninput: (e: Event) => onSet((e.target as HTMLInputElement).value),
+      }) as HTMLInputElement;
 
     const save = async () => {
       const payload: Partial<DeviceRecord> & { name: string; type: 'ssh' | 'http' } = {
@@ -116,6 +173,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
         ramGb: Number(d.ramGb) || 0,
         selectedModel: String(d.selectedModel ?? '').trim(),
         ctxSize: Number(d.ctxSize) || 32768,
+        turbo: d.turbo !== false,
         ...(formType === 'ssh' ? { ssh } : { http: httpCfg }),
       };
       const res = await window.lmx.devicesSave(payload);
@@ -126,75 +184,128 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       }
       snap = res.snapshot;
       editing = null;
-      deps.toast(`Saved ${res.device?.name ?? 'device'}. Click Scan to detect its models.`);
+      deps.toast(`Saved ${res.device?.name ?? 'device'}. Scanning…`);
       render();
       deps.onChange();
+      if (res.device) {
+        const probed = await window.lmx.devicesProbe(res.device.id);
+        if (probed) {
+          snap = probed.snapshot;
+          render();
+          deps.onChange();
+        }
+      }
     };
 
-    return h('div', { class: 'card set-card dev-form' },
-      h('div', { class: 'dev-form-head' },
-        h('div', { class: 'dev-form-title' }, d.isNew ? 'Add remote device' : `Edit ${d.name || d.id}`),
-        h('div', { class: 'dev-type-tabs' },
-          h('button', {
-            class: `btn btn-sm ${formType === 'ssh' ? 'btn-primary' : 'btn-ghost'}`,
-            type: 'button',
-            onclick: () => { formType = 'ssh'; d.type = 'ssh'; render(); },
-          }, 'SSH Machine'),
-          h('button', {
-            class: `btn btn-sm ${formType === 'http' ? 'btn-primary' : 'btn-ghost'}`,
-            type: 'button',
-            onclick: () => { formType = 'http'; d.type = 'http'; render(); },
-          }, 'HTTP / OpenAI Endpoint'),
+    return h('div', { class: 'card set-card' },
+      setRow(
+        d.isNew ? 'Add a remote device' : `Edit ${d.name || d.id}`,
+        'Connect another GPU computer over SSH or an OpenAI-compatible LAN server.',
+        select(
+          [
+            { value: 'ssh', label: 'SSH Machine', sub: 'Manages llama-server over SSH + local tunnel' },
+            { value: 'http', label: 'HTTP Endpoint', sub: 'Any OpenAI-compatible server on your network' },
+          ],
+          formType,
+          (v) => { formType = v as 'ssh' | 'http'; d.type = formType; render(); },
+          { cls: 'sel-plain', width: 280 },
         ),
       ),
-      h('div', { class: 'dev-grid' },
-        field('Device name', inp(d.name ?? '', 'e.g. Dell Reviewer', (v) => { d.name = v; })),
-        field('Machine label', inp(d.hostLabel ?? '', 'e.g. OptiPlex 790', (v) => { d.hostLabel = v; })),
-        field('Agent role', inp(d.role ?? '', 'e.g. Code Review & Bugfix', (v) => { d.role = v; })),
-        field('Capabilities (comma-separated)', inp((d.capabilities ?? []).join(', '), 'review, bugfix, research, vision', (v) => {
-          d.capabilities = v.split(',').map((x) => x.trim()).filter(Boolean);
-        })),
-        field('GPU label (optional)', inp(d.gpu ?? '', 'Auto-detected on Scan', (v) => { d.gpu = v; })),
-        field('Context size', inp(String(d.ctxSize ?? 32768), '32768', (v) => { d.ctxSize = Number(v) || 32768; }, 'number')),
-        ...(formType === 'ssh'
-          ? [
-              field('SSH user', inp(ssh.user, 'e.g. ainode1', (v) => { ssh.user = v; })),
-              field('Host / IP', inp(ssh.host, 'e.g. 192.168.1.50 or fe80::...', (v) => { ssh.host = v; })),
-              field('Windows IPv6 interface (optional)', inp(ssh.interfaceAlias ?? '', 'e.g. Ethernet', (v) => { ssh.interfaceAlias = v; })),
-              field('SSH HostKeyAlias (optional)', inp(ssh.hostKeyAlias ?? '', 'e.g. workbench-dell', (v) => { ssh.hostKeyAlias = v; })),
-              field('Remote llama-server port', inp(String(ssh.remotePort), '8080', (v) => { ssh.remotePort = Number(v) || 8080; }, 'number')),
-              field('Local tunnel port', inp(String(ssh.localPort), '18081', (v) => { ssh.localPort = Number(v) || 18081; }, 'number')),
-              field('Remote models folder', inp(ssh.remoteModelDir, '$HOME/.local/share/ai-workbench/models', (v) => { ssh.remoteModelDir = v; }), true),
-              field('Remote llama-server path', inp(ssh.remoteLlamaBin, 'llama-server or full path', (v) => { ssh.remoteLlamaBin = v; }), true),
-              field('Remote LD_LIBRARY_PATH (optional)', inp(ssh.remoteLdPath ?? '', 'Optional CUDA library path', (v) => { ssh.remoteLdPath = v; }), true),
-            ]
-          : [
-              field('OpenAI-compatible Base URL', inp(httpCfg.baseUrl, 'http://192.168.1.50:8080/v1', (v) => { httpCfg.baseUrl = v; }), true),
-              field('API Key (optional)', inp(httpCfg.apiKey ?? '', 'Leave blank for local LAN servers', (v) => { httpCfg.apiKey = v; }, 'password'), true),
-            ]),
-      ),
-      h('div', { class: 'dev-form-acts' },
+      setRow('Device name', 'Shown in Settings and when LocalMaxxer delegates tasks.', inp(d.name ?? '', 'e.g. Dell Reviewer', (v) => { d.name = v; })),
+      setRow('Machine label', 'Optional hardware name (e.g. OptiPlex 790, Razer Blade 15).', inp(d.hostLabel ?? '', 'OptiPlex 790', (v) => { d.hostLabel = v; })),
+      setRow('Agent role', 'Tells LocalMaxxer what kind of subtasks to send here.', inp(d.role ?? '', 'Code review, bugfix, research', (v) => { d.role = v; })),
+      setRow('Capabilities', 'Comma-separated tags (e.g. review, bugfix, vision, research).', inp((d.capabilities ?? []).join(', '), 'review, bugfix', (v) => {
+        d.capabilities = v.split(',').map((x) => x.trim()).filter(Boolean);
+      })),
+      ...(formType === 'ssh'
+        ? [
+            setRow('SSH user', 'Linux username on the remote machine.', inp(ssh.user, 'ainode1', (v) => { ssh.user = v; })),
+            setRow('Host or IP', 'IPv4, hostname, or Ethernet IPv6 link-local address.', inp(ssh.host, '192.168.1.50 or fe80::…', (v) => { ssh.host = v; })),
+            setRow('Network interface', 'Windows adapter name for IPv6 link-local (optional, e.g. Ethernet).', inp(ssh.interfaceAlias ?? '', 'Ethernet', (v) => { ssh.interfaceAlias = v; })),
+            setRow('MAC address', 'Optional. Automatically finds the machine if hotspot DHCP changes its IP.', inp(ssh.mac ?? '', '38-00-25-AA-44-B6', (v) => { ssh.mac = v; })),
+            setRow('SSH HostKeyAlias', 'Optional known_hosts alias.', inp(ssh.hostKeyAlias ?? '', 'workbench-dell', (v) => { ssh.hostKeyAlias = v; })),
+            setRow('SSH private key', 'Optional path to key file (leave blank for default ~/.ssh).', inp(ssh.identityFile ?? '', 'Default SSH key', (v) => { ssh.identityFile = v; })),
+            setRow('SSH known_hosts', 'Optional path to known_hosts file.', inp(ssh.knownHostsFile ?? '', 'Default known_hosts', (v) => { ssh.knownHostsFile = v; })),
+            setRow('Remote models folder', 'Directory containing .gguf models on the remote machine.', inp(ssh.remoteModelDir, '$HOME/.local/share/ai-workbench/models', (v) => { ssh.remoteModelDir = v; })),
+            setRow('Remote llama-server path', 'Binary name or directory containing llama-server.', inp(ssh.remoteLlamaBin, 'llama-server', (v) => { ssh.remoteLlamaBin = v; })),
+            setRow('Remote LD_LIBRARY_PATH', 'Optional CUDA library path on the remote machine.', inp(ssh.remoteLdPath ?? '', 'Optional', (v) => { ssh.remoteLdPath = v; })),
+            setRow('Ports (remote / tunnel)', 'Remote server port and local forwarded port.', h('div', { class: 'dev-ports' },
+              inp(String(ssh.remotePort), '8080', (v) => { ssh.remotePort = Number(v) || 8080; }, 'number'),
+              inp(String(ssh.localPort), '18081', (v) => { ssh.localPort = Number(v) || 18081; }, 'number'),
+            )),
+          ]
+        : [
+            setRow('Base URL', 'OpenAI-compatible endpoint URL (e.g. http://192.168.1.50:8080/v1).', inp(httpCfg.baseUrl, 'http://192.168.1.50:8080/v1', (v) => { httpCfg.baseUrl = v; })),
+            setRow('API key', 'Optional Bearer token for authenticated endpoints.', inp(httpCfg.apiKey ?? '', 'Leave blank for local LAN', (v) => { httpCfg.apiKey = v; }, 'password')),
+          ]),
+      setRow('', null, h('div', { class: 'row-acts' },
         h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => { editing = null; render(); } }, 'Cancel'),
         h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => void save() }, icon('check', 14), 'Save device'),
-      ),
+      )),
     );
+  }
+
+  function modelChoicesFor(d: DeviceView): Choice[] {
+    const out: Choice[] = [];
+    const seen = new Set<string>();
+    const addRemote = (m: RemoteModelInfo) => {
+      if (seen.has(m.id)) return;
+      seen.add(m.id);
+      const parsed = formatRemoteModel(m.id);
+      const subParts = [m.sizeGb ? `${m.sizeGb} GB` : '', 'Installed on this device', m.turbo ? 'Turbo drafter ready' : ''].filter(Boolean);
+      out.push({
+        value: m.id,
+        label: parsed.label,
+        tag: parsed.quant ?? (m.turbo ? 'Turbo' : undefined),
+        sub: subParts.join(' · '),
+        pic: () => faceOf(parsed.maker, 22),
+        sees: m.vision,
+      });
+    };
+
+    for (const m of d.availableModels) addRemote(m);
+
+    // Include LocalMaxxer's own catalog models (matching its native model selector)
+    for (const cm of deps.catalogModels()) {
+      if (seen.has(cm.id)) continue;
+      const installed = d.availableModels.find((rm) => rm.id.toLowerCase().includes(cm.id.toLowerCase().split('-')[0]));
+      if (installed) continue;
+      seen.add(cm.id);
+      out.push({
+        value: cm.id,
+        label: cm.name,
+        tag: cm.turbo ? 'Turbo' : undefined,
+        sub: `Not downloaded on ${d.name} yet`,
+        disabled: d.type === 'ssh',
+        pic: () => faceOf(faceName(cm.id), 22),
+        sees: !!cm.vision,
+      });
+    }
+
+    if (d.selectedModel && !seen.has(d.selectedModel)) {
+      const parsed = formatRemoteModel(d.selectedModel);
+      out.unshift({
+        value: d.selectedModel,
+        label: parsed.label,
+        tag: parsed.quant,
+        sub: d.availableModels.length ? 'Selected model' : 'Click Scan to verify installed models',
+        pic: () => faceOf(parsed.maker, 22),
+      });
+    }
+    if (!out.length) {
+      out.push({ value: '', label: 'No models scanned yet', sub: 'Click Scan to detect models on this device', disabled: true });
+    }
+    return out;
   }
 
   function renderDeviceCard(d: DeviceView): HTMLElement {
     const busy = busyIds.has(d.id) || d.status === 'loading';
     const loaded = d.status === 'loaded' || d.status === 'busy';
-    const gpuText = d.hardware.gpu || d.gpu || 'GPU not scanned yet';
-    const vramText = d.hardware.vramTotalGb
-      ? `${fmt(d.hardware.vramUsedGb ?? 0, 1)} / ${fmt(d.hardware.vramTotalGb, 1)} GB VRAM`
-      : d.vramGb ? `${d.vramGb} GB VRAM` : 'VRAM —';
-    const ramText = d.hardware.ramTotalGb
-      ? `${fmt(d.hardware.ramUsedGb ?? 0, 1)} / ${fmt(d.hardware.ramTotalGb, 1)} GB RAM`
-      : d.ramGb ? `${d.ramGb} GB RAM` : 'RAM —';
-    const vramPct = d.hardware.vramTotalGb
-      ? Math.min(100, Math.round(((d.hardware.vramUsedGb ?? 0) / d.hardware.vramTotalGb) * 100))
-      : 0;
+    const gpuName = d.hardware.gpu || d.gpu || 'Not scanned yet';
+    const vramTotal = d.hardware.vramTotalGb ?? (d.vramGb || undefined);
+    const ramTotal = d.hardware.ramTotalGb ?? (d.ramGb || undefined);
     const addr = d.type === 'ssh'
-      ? `${d.ssh?.user ?? ''}@${d.ssh?.host ?? ''} → :${d.ssh?.localPort ?? ''}`
+      ? `${d.ssh?.user ?? ''}@${d.ssh?.host ?? ''}${d.ssh?.interfaceAlias ? `%${d.ssh.interfaceAlias}` : ''} · :${d.ssh?.localPort ?? ''}`
       : (d.http?.baseUrl ?? '');
 
     const onProbe = async () => {
@@ -204,8 +315,9 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       busyIds.delete(d.id);
       if (res) {
         snap = res.snapshot;
+        const fresh = snap.devices.find((x) => x.id === d.id);
         if (!res.ok && res.error) deps.toast(`${d.name}: ${res.error}`);
-        else deps.toast(`${d.name}: scanned (${snap.devices.find((x) => x.id === d.id)?.availableModels.length ?? 0} models found).`);
+        else deps.toast(`${d.name}: ${fresh?.availableModels.length ?? 0} model${fresh?.availableModels.length === 1 ? '' : 's'} found.`);
       }
       render();
       deps.onChange();
@@ -221,25 +333,18 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       if (res) {
         snap = res.snapshot;
         if (!res.ok && res.error) deps.toast(`${d.name}: ${res.error}`);
-        else deps.toast(loaded ? `Unloaded ${d.name}.` : `${d.name} loaded and ready for parallel tasks.`);
+        else deps.toast(loaded ? `Unloaded ${d.name}.` : `${d.name} is loaded and ready for parallel tasks.`);
       }
       render();
       deps.onChange();
     };
 
-    const onModelChange = async (val: string) => {
-      const res = await window.lmx.devicesSave({ ...d, selectedModel: val });
+    const savePatch = async (patch: Partial<DeviceRecord>) => {
+      const res = await window.lmx.devicesSave({ ...d, ...patch });
       if (res?.ok) {
         snap = res.snapshot;
         render();
-      }
-    };
-
-    const onCtxChange = async (val: number) => {
-      const res = await window.lmx.devicesSave({ ...d, ctxSize: val });
-      if (res?.ok) {
-        snap = res.snapshot;
-        render();
+        deps.onChange();
       }
     };
 
@@ -253,89 +358,101 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       }
     };
 
-    const modelOptions = [...d.availableModels];
-    if (d.selectedModel && !modelOptions.some((m) => m.id === d.selectedModel)) {
-      modelOptions.unshift({ id: d.selectedModel });
-    }
+    const loadSw = h('button', {
+      class: `switch ${loaded ? 'on' : ''}`,
+      role: 'switch',
+      'aria-checked': String(loaded),
+      type: 'button',
+      disabled: busy,
+      title: loaded ? 'Unload model and free remote GPU memory' : 'Load the selected model on this machine',
+      onclick: () => void onLoadToggle(),
+    }, h('span', { class: 'knob' }));
 
-    const modelControl = modelOptions.length > 0
-      ? h('select', {
-          class: 'dev-sel',
-          disabled: busy || loaded,
-          title: loaded ? 'Unload device first to switch models' : 'Model to load on this device',
-          onchange: (e: Event) => void onModelChange((e.target as HTMLSelectElement).value),
-        },
-          ...modelOptions.map((m) => h('option', { value: m.id, selected: m.id === d.selectedModel }, `${m.id}${m.sizeGb ? ` (${m.sizeGb} GB)` : ''}`)),
-        )
-      : h('input', {
-          class: 'dev-inp dev-model-inp',
-          value: d.selectedModel,
-          disabled: busy || loaded,
-          placeholder: d.type === 'ssh' ? 'Click Scan to list GGUF models, or type filename' : 'Click Scan or type model ID',
-          onchange: (e: Event) => void onModelChange((e.target as HTMLInputElement).value),
-        });
-
-    const ctxControl = h('select', {
-      class: 'dev-sel dev-ctx-sel',
+    const turboOn = d.turbo !== false;
+    const turboSw = h('button', {
+      class: `switch ${turboOn ? 'on' : ''}`,
+      role: 'switch',
+      'aria-checked': String(turboOn),
+      type: 'button',
       disabled: busy || loaded,
-      title: 'Context length on this device',
-      onchange: (e: Event) => void onCtxChange(Number((e.target as HTMLSelectElement).value)),
-    },
-      ...[16384, 32768, 65536].map((n) => h('option', { value: String(n), selected: (d.ctxSize || 32768) === n }, `${Math.round(n / 1024)}K ctx`)),
+      title: loaded ? 'Unload to change Turbo setting' : 'Use speculative drafting / Turbo when a drafter is available on this device',
+      onclick: () => void savePatch({ turbo: !turboOn }),
+    }, h('span', { class: 'knob' }));
+
+    const modelChoices = modelChoicesFor(d);
+    const loadedNice = d.loadedModel ? formatRemoteModel(d.loadedModel).label : null;
+    const headerSub = [
+      d.hostLabel || '',
+      STATUS_LABEL[d.status] ?? d.status,
+      loadedNice ? `Running ${loadedNice}` : addr,
+    ].filter(Boolean).join(' · ');
+
+    const headerActs = h('div', { class: 'row-acts' },
+      h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: busy, title: 'Scan GPU, RAM, and installed models', onclick: () => void onProbe() }, busy ? h('span', { class: 'spinner-xs' }) : icon('refresh', 14), 'Scan'),
+      h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: busy || loaded, onclick: () => openForm(d) }, 'Edit'),
+      h('button', { class: 'icon-btn sm2', type: 'button', disabled: busy, title: 'Remove device', 'aria-label': `Remove ${d.name}`, onclick: () => void onRemove() }, icon('trash', 15)),
+      loadSw,
     );
 
-    return h('div', { class: `card set-card dev-card status-${d.status}` },
-      h('div', { class: 'dev-head' },
-        h('div', { class: 'dev-title-col' },
-          h('div', { class: 'dev-title-row' },
-            h('span', { class: `dev-dot ${d.status}` }),
-            h('span', { class: 'dev-name' }, d.name),
-            d.hostLabel ? h('span', { class: 'dev-sub' }, d.hostLabel) : null,
-            h('span', { class: 'dev-type' }, d.type.toUpperCase()),
-            h('span', { class: `dev-status ${d.status}` }, STATUS_LABEL[d.status] ?? d.status),
+    const hasMemBars = d.hardware.vramTotalGb !== undefined || d.hardware.ramTotalGb !== undefined;
+    const hwBlock = hasMemBars
+      ? h('div', { class: 'mem-grid' },
+          memBar('Graphics memory', d.hardware.vramUsedGb, d.hardware.vramTotalGb, gpuName),
+          memBar('RAM', d.hardware.ramUsedGb, d.hardware.ramTotalGb, d.role || 'Remote worker'),
+        )
+      : h('div', { class: 'pc-strip flat' },
+          pcItem('gpu', gpuName, vramTotal ? `${vramTotal} GB` : 'Not scanned'),
+          pcItem('ram', ramTotal ? `${ramTotal} GB RAM` : 'RAM —', d.type.toUpperCase()),
+          pcItem('agent', d.role || 'Worker', d.capabilities.slice(0, 2).join(', ') || 'Parallel agent'),
+        );
+
+    return h('div', { class: 'card set-card' },
+      h('div', { class: 'set-row' },
+        h('div', { class: 'set-text' },
+          h('div', { class: 'set-title dev-title-line' },
+            h('span', { class: `chip-dot ${loaded ? 'on' : busy ? 'loading' : 'off'}` }),
+            d.name,
+            d.status === 'busy' ? h('span', { class: 'badge accent' }, 'Working') : null,
           ),
-          h('div', { class: 'dev-addr' }, addr, d.role ? ` · ${d.role}` : ''),
+          h('div', { class: 'set-sub' }, headerSub),
         ),
-        h('div', { class: 'dev-head-acts' },
-          h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: busy, title: 'Scan GPU, RAM, and installed models on this machine', onclick: () => void onProbe() }, icon('refresh', 13), 'Scan'),
-          h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: busy || loaded, title: loaded ? 'Unload to edit' : 'Edit device settings', onclick: () => openForm(d) }, 'Edit'),
-          h('button', { class: 'icon-btn sm2', type: 'button', disabled: busy, title: 'Remove device', onclick: () => void onRemove() }, icon('trash', 14)),
-        ),
+        headerActs,
       ),
-      h('div', { class: 'dev-hw' },
-        h('span', { class: 'dev-hw-item' }, icon('gpu', 14), gpuText),
-        h('span', { class: 'dev-hw-item' }, icon('ram', 14), vramText),
-        h('span', { class: 'dev-hw-item' }, icon('cpu', 14), ramText),
+      hwBlock,
+      setRow(
+        'Model',
+        d.availableModels.length
+          ? `${d.availableModels.length} ${d.availableModels.length === 1 ? 'model' : 'models'} installed on this device.`
+          : 'Click Scan to list models on this device.',
+        select(modelChoices, d.selectedModel, (v) => void savePatch({ selectedModel: v }), { cls: 'sel-plain', width: 320, disabled: busy || loaded }),
       ),
-      d.hardware.vramTotalGb
-        ? h('div', { class: 'dev-vram-bar' }, h('div', { class: 'dev-vram-fill', style: { width: `${vramPct}%` } }))
+      d.type === 'ssh'
+        ? setRow(
+            'Context length',
+            'How much conversation context this device keeps in VRAM.',
+            select(
+              [16384, 32768, 65536].map((n) => ({ value: String(n), label: `${ctxWord(n)} context` })),
+              String(d.ctxSize || 32768),
+              (v) => void savePatch({ ctxSize: Number(v) || 32768 }),
+              { cls: 'sel-plain', width: 170, disabled: busy || loaded },
+            ),
+          )
         : null,
-      d.capabilities.length
-        ? h('div', { class: 'dev-caps' }, ...d.capabilities.map((c) => h('span', { class: 'dev-cap' }, c)))
-        : null,
-      h('div', { class: 'dev-ctrl' },
-        h('div', { class: 'dev-model-row' }, modelControl, d.type === 'ssh' ? ctxControl : null),
-        h('button', {
-          class: `btn btn-sm ${loaded ? 'btn-ghost' : 'btn-primary'}`,
-          type: 'button',
-          disabled: busy,
-          onclick: () => void onLoadToggle(),
-        }, busy ? h('span', { class: 'spinner-xs' }) : icon(loaded ? 'stop' : 'bolt', 14), loaded ? 'Unload' : d.status === 'loading' ? 'Loading…' : 'Load model'),
+      setRow(
+        'Turbo',
+        d.hardware.draftPath
+          ? 'Speculative drafter detected on this machine.'
+          : 'Automatically enables speculative drafting when a drafter is present on this device.',
+        turboSw,
       ),
-      loaded && d.loadedModel
-        ? h('div', { class: 'dev-loaded-note' }, icon('check', 13), `Running ${d.loadedModel} — available for parallel delegation`)
-        : null,
       d.activeTasks.length
-        ? h('div', { class: 'dev-tasks' },
-            ...d.activeTasks.map((t) => h('div', { class: 'dev-task-row' },
-              h('span', { class: 'spinner-xs' }),
-              h('span', { class: 'dev-task-id' }, t.id),
-              h('span', { class: 'dev-task-txt' }, t.prompt),
-            )),
+        ? h('div', { class: 'set-note dev-active-note' },
+            h('span', { class: 'spinner-xs' }),
+            h('span', null, d.activeTasks.map((t) => `${t.id}: ${t.prompt}`).join(' · ')),
           )
         : null,
       d.error
-        ? h('div', { class: 'dev-err' }, icon('alert', 13), d.error)
+        ? h('div', { class: 'set-note dev-err-note' }, icon('alert', 14), d.error)
         : null,
     );
   }
@@ -344,14 +461,12 @@ export function createDevicesSection(deps: DevicesUiDeps) {
     const local = deps.localSummary();
     const readyCount = snap.devices.filter((d) => d.status === 'loaded' || d.status === 'busy').length;
 
-    const toggleCard = h('div', { class: 'card set-card' },
-      h('div', { class: 'set-row' },
-        h('div', { class: 'set-row-text' },
-          h('div', { class: 'set-row-label' }, 'Multi-device agents'),
-          h('div', { class: 'set-row-sub' }, snap.enabled
-            ? `Enabled. Each machine loads its own model manually and works in parallel with this ${PC} via the delegate tool (no GPU pooling).`
-            : `Off by default. Turn on to connect additional GPU machines over SSH or LAN HTTP so LocalMaxxer can delegate work concurrently.`),
-        ),
+    const mainCard = h('div', { class: 'card set-card' },
+      setRow(
+        'Multi-device agents',
+        snap.enabled
+          ? `On. Each computer runs its own model manually and works in parallel with this ${PC} (no GPU pooling).`
+          : `Connect other GPU computers over SSH or LAN so LocalMaxxer can delegate tasks to run side-by-side.`,
         h('button', {
           class: `switch ${snap.enabled ? 'on' : ''}`,
           role: 'switch',
@@ -367,87 +482,72 @@ export function createDevicesSection(deps: DevicesUiDeps) {
           },
         }, h('span', { class: 'knob' })),
       ),
+      ...(snap.enabled
+        ? [
+            setRow(
+              `This ${PC} · Primary orchestrator`,
+              `${local.model} · ${local.gpu} · ${local.vram} · ${local.ram}`,
+              h('span', { class: `badge ${local.loaded ? 'accent' : ''}` }, local.loaded ? 'Loaded' : 'Ready'),
+            ),
+            setRow(
+              `${snap.devices.length} remote ${snap.devices.length === 1 ? 'device' : 'devices'}`,
+              `${readyCount} loaded and ready for parallel delegation.`,
+              h('div', { class: 'row-acts' },
+                snap.hasDistragent
+                  ? h('button', {
+                      class: 'btn btn-sm btn-ghost',
+                      type: 'button',
+                      onclick: async () => {
+                        const res = await window.lmx.devicesImportDistragent();
+                        if (!res) return;
+                        snap = res.snapshot;
+                        deps.toast(res.ok ? (res.imported ? `Synced ${res.imported} remote device${res.imported === 1 ? '' : 's'} from Distragent and started scanning.` : 'Distragent devices are already up to date.') : (res.error ?? 'Import failed.'));
+                        render();
+                        deps.onChange();
+                      },
+                    }, icon('download', 14), 'Import from Distragent')
+                  : null,
+                snap.devices.length > 0
+                  ? h('button', {
+                      class: 'btn btn-sm btn-ghost',
+                      type: 'button',
+                      onclick: async () => {
+                        for (const d of snap.devices) busyIds.add(d.id);
+                        render();
+                        await Promise.all(snap.devices.map((d) => window.lmx.devicesProbe(d.id)));
+                        const latest = await window.lmx.devicesState();
+                        busyIds.clear();
+                        if (latest) snap = latest;
+                        deps.toast('Scanned all remote devices.');
+                        render();
+                        deps.onChange();
+                      },
+                    }, icon('refresh', 14), 'Scan all')
+                  : null,
+                h('button', {
+                  class: 'btn btn-sm btn-primary',
+                  type: 'button',
+                  onclick: () => openForm(),
+                }, icon('plus', 14), 'Add device'),
+              ),
+            ),
+          ]
+        : []),
     );
 
     if (!snap.enabled) {
-      root.replaceChildren(toggleCard);
+      root.replaceChildren(mainCard);
       return;
     }
 
-    const localCard = h('div', { class: 'card set-card dev-card dev-local' },
-      h('div', { class: 'dev-head' },
-        h('div', { class: 'dev-title-col' },
-          h('div', { class: 'dev-title-row' },
-            h('span', { class: `dev-dot ${local.loaded ? 'loaded' : 'idle'}` }),
-            h('span', { class: 'dev-name' }, `This ${PC}`),
-            h('span', { class: 'dev-type' }, 'PRIMARY'),
-            h('span', { class: `dev-status ${local.loaded ? 'loaded' : 'idle'}` }, local.loaded ? 'Loaded' : 'Ready'),
-          ),
-          h('div', { class: 'dev-addr' }, `Primary orchestrator · ${local.model}`),
-        ),
-      ),
-      h('div', { class: 'dev-hw' },
-        h('span', { class: 'dev-hw-item' }, icon('gpu', 14), local.gpu),
-        h('span', { class: 'dev-hw-item' }, icon('ram', 14), local.vram),
-        h('span', { class: 'dev-hw-item' }, icon('cpu', 14), local.ram),
-      ),
-    );
-
-    const toolbar = h('div', { class: 'dev-bar' },
-      h('div', { class: 'dev-bar-meta' }, `${snap.devices.length} remote ${snap.devices.length === 1 ? 'machine' : 'machines'} · ${readyCount} loaded`),
-      h('div', { class: 'dev-bar-acts' },
-        snap.hasDistragent
-          ? h('button', {
-              class: 'btn btn-sm btn-ghost',
-              type: 'button',
-              onclick: async () => {
-                const res = await window.lmx.devicesImportDistragent();
-                if (!res) return;
-                snap = res.snapshot;
-                deps.toast(res.ok ? (res.imported ? `Imported ${res.imported} remote device${res.imported === 1 ? '' : 's'} from Distragent.` : 'All Distragent remote devices are already added.') : (res.error ?? 'Import failed.'));
-                render();
-                deps.onChange();
-              },
-            }, icon('download', 13), 'Import from Distragent')
-          : null,
-        snap.devices.length > 0
-          ? h('button', {
-              class: 'btn btn-sm btn-ghost',
-              type: 'button',
-              onclick: async () => {
-                for (const d of snap.devices) {
-                  busyIds.add(d.id);
-                }
-                render();
-                await Promise.all(snap.devices.map((d) => window.lmx.devicesProbe(d.id)));
-                const latest = await window.lmx.devicesState();
-                busyIds.clear();
-                if (latest) snap = latest;
-                deps.toast('Finished scanning all remote devices.');
-                render();
-                deps.onChange();
-              },
-            }, icon('refresh', 13), 'Scan all')
-          : null,
-        h('button', {
-          class: 'btn btn-sm btn-primary',
-          type: 'button',
-          onclick: () => openForm(),
-        }, icon('plus', 14), 'Add device'),
-      ),
-    );
-
     const empty = snap.devices.length === 0 && !editing
-      ? h('div', { class: 'card set-card dev-empty' },
-          h('div', { class: 'dev-empty-t' }, 'No remote devices configured yet'),
-          h('div', { class: 'dev-empty-s' }, 'Add another GPU PC over SSH or any OpenAI-compatible LAN server (llama-server, Ollama, LM Studio). Load models manually per device so LocalMaxxer can run tasks across machines in parallel.'),
+      ? h('div', { class: 'card set-card' },
+          h('div', { class: 'set-note' }, icon('info', 14), 'No remote devices added yet. Click “Add device” or “Import from Distragent” above to connect another GPU machine.'),
         )
       : null;
 
     root.replaceChildren(
-      toggleCard,
-      localCard,
-      toolbar,
+      mainCard,
       ...(editing ? [renderForm()!] : []),
       ...(empty ? [empty] : []),
       ...snap.devices.map(renderDeviceCard),
