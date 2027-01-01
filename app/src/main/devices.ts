@@ -194,12 +194,12 @@ class LmxRemoteClient extends EventEmitter {
     const modelDir = ssh.remoteModelDir || '$HOME/.local/share/ai-workbench/models';
     const bin = ssh.remoteLmxBin?.trim() || DEFAULT_LMX_BIN;
     const cmd = [
-      'pkill -f "[l]mx-engine serve" 2>/dev/null || true',
+      'for p in $(pgrep -f "lmx-engine serve" 2>/dev/null); do [ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill "$p" 2>/dev/null || true; done',
       'sleep 0.2',
       `BIN=${shPath(bin)}`,
       'if [ ! -x "$BIN" ]; then echo "LMX_NOT_FOUND:$BIN" >&2; exit 127; fi',
       `LMX_MODELS=${shPath(modelDir)} LMX_ALLCORES=1 exec "$BIN" serve`,
-    ].join('; ');
+    ].join('\n');
 
     const child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, cmd], {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1862,7 +1862,7 @@ export class DeviceManager extends EventEmitter {
           'if [ "$RC" -ne 0 ]; then exit "$RC"; fi',
           `FSZ=$(stat -c %s "$PART" 2>/dev/null || echo 0); if [ "$FSZ" -ne ${totalBytes} ]; then rm -f "$PART"; echo "Incomplete file ($FSZ of ${totalBytes} bytes)" >&2; exit 1; fi`,
           'mv -f "$PART" "$FINAL"',
-        ].join('; ');
+        ].join('\n');
 
         child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, script], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
         ctrl.proc = child;
@@ -1910,7 +1910,7 @@ export class DeviceManager extends EventEmitter {
         'rm -f "$ERRF"',
         `FSZ=$(stat -c %s "$PART" 2>/dev/null || echo 0); if [ "$FSZ" -ne ${expectedBytes} ]; then rm -f "$PART"; echo "Incomplete file ($FSZ of ${expectedBytes} bytes)" >&2; exit 1; fi`,
         'mv -f "$PART" "$FINAL"',
-      ].join('; ');
+      ].join('\n');
 
       const child = spawn('ssh', [...sshBaseArgs(ssh), '-T', target, script], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
       ctrl.proc = child;
@@ -2134,14 +2134,14 @@ export class DeviceManager extends EventEmitter {
     const mmprojFlag = matched?.vision && r.hardware.mmprojPath ? ` --mmproj ${shQuote(r.hardware.mmprojPath)}` : '';
     const draftFlag = d.turbo !== false && r.hardware.draftPath ? ` -md ${shQuote(r.hardware.draftPath)}` : '';
     const startCmd = [
-      `pkill -f "llama-server.*--port[= ]${ssh.remotePort}\\b" 2>/dev/null || true`,
+      `for p in $(pgrep -f "llama-server.*--port[= ]${ssh.remotePort}" 2>/dev/null); do [ "$p" != "$$" ] && [ "$p" != "$PPID" ] && kill "$p" 2>/dev/null || true; done`,
       'sleep 0.5',
-      `MODEL_PATH=${remoteModelPath.startsWith('$HOME') ? `"${remoteModelPath}"` : shQuote(remoteModelPath)}`,
+      `MODEL_PATH=${shPath(remoteModelPath)}`,
       'if [ ! -f "$MODEL_PATH" ]; then echo "MODEL_NOT_FOUND:$MODEL_PATH" >&2; exit 2; fi',
-      `BIN_PATH=${binDir.startsWith('$HOME') ? `"${binDir}"` : shQuote(binDir)}`,
+      `BIN_PATH=${shPath(binDir)}`,
       `nohup env ${ldPrefix}"$BIN_PATH" -m "$MODEL_PATH"${mmprojFlag}${draftFlag} --host 127.0.0.1 --port ${ssh.remotePort} --ctx-size ${d.ctxSize} -ngl 99 --flash-attn on --jinja --alias ${shQuote(d.id)} > ${shQuote(logPath)} 2>&1 < /dev/null &`,
       'sleep 0.5',
-    ].join('; ');
+    ].join('\n');
 
     const launched = await runSshCommand(ssh, startCmd, 20_000);
     if (!launched.ok) {
