@@ -2,7 +2,7 @@ import { AgentSettings, Bench, DlState, HwReport, ModelRec, Plan, newId, on, req
 import { HubPick, bitsOf, fromDrive, hubId, inTurbo, tiers as sharedTiers, myTier, withBits } from './tiers.js';
 import { makerMark } from './maker.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
-import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
+import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, delegateTaskId, fileOf, isSubAgentStep, patchSubAgentCard, patchSubAgentCards, patchToolGroup, patchToolRow, subAgentCard, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, turboMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
 import { running, eyesOf, chooseFolder, downloadPanel, items, modelsFolder, onDownloads, ownModels, refresh as refreshDownloads, variantsOf, watch, hasQwen4 } from './downloads.js';
@@ -856,9 +856,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ? h('button', {
           class: `chip dev-ctl-chip ${devBusy > 0 ? 'busy' : ''}`,
           type: 'button',
-          title: 'Manage loaded remote GPU agents in Settings → Devices',
-          onclick: () => openSettingsAt('devices'),
-        }, icon('nodes', 13), h('span', null, devBusy > 0 ? `${devBusy} working · ${devReady} devices` : `${devReady} ${devReady === 1 ? 'device' : 'devices'}`))
+          title: devBusy > 0 ? 'Jump to active sub-agent in chat' : 'Manage remote GPU agents in Settings → Devices',
+          onclick: () => {
+            const cards = Array.from(chatView.querySelectorAll<HTMLElement>('.subagent-card'));
+            const activeCard = [...cards].reverse().find((el) => el.classList.contains('s-running')) ?? cards[cards.length - 1];
+            if (devBusy > 0 && activeCard) {
+              activeCard.classList.add('open');
+              activeCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            } else {
+              openSettingsAt('devices');
+            }
+          },
+        }, icon('nodes', 13), h('span', null, devBusy > 0 ? `${devBusy} of ${devReady} working` : `${devReady} ${devReady === 1 ? 'device' : 'devices'}`))
       : null;
     ctlRow.replaceChildren(
       ...(vid || pcNow ? [] : [toolsPop, ...(folderPop ? [folderPop] : [])]), thinkPop, ...(turboPop ? [turboPop] : []), ...(vid ? [] : [pcPop]), ...(vid || pcNow ? [] : [...(permPop ? [permPop] : [])]), ...(canSkill() ? [skillMenu.el] : []),
@@ -2046,6 +2055,21 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             return true;
           },
         });
+      } else if (isSubAgentStep(s)) {
+        flush();
+        const tid = delegateTaskId(s);
+        const task = tid ? (devicesUi?.snapshot().tasks.find((t) => t.id === tid) ?? null) : null;
+        const stopSub = (id: string) => { void window.lmx.devicesStopTask(id); };
+        want.push({
+          key: `sa${i}`,
+          sig: `${stepSig(s)}|${tid ?? ''}`,
+          make: () => subAgentCard(s, task, stopSub),
+          patch: (el) => {
+            const liveTid = delegateTaskId(s);
+            const liveTask = liveTid ? (devicesUi?.snapshot().tasks.find((t) => t.id === liveTid) ?? null) : null;
+            return patchSubAgentCard(el, s, liveTask, stopSub);
+          },
+        });
       } else {
         if (!run.length) runAt = i;
         run.push(s);
@@ -2172,12 +2196,19 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     toast: (t) => toast(t),
     onChange: () => renderControls(),
   });
+  const stopRemoteTask = (id: string) => { void window.lmx.devicesStopTask(id); };
   on((m) => {
     if (m.type === 'devices_state') {
-      devicesUi?.update(m as unknown as DevicesSnapshot);
+      const snap = m as unknown as DevicesSnapshot;
+      devicesUi?.update(snap);
+      patchSubAgentCards(chatView, snap.tasks ?? [], stopRemoteTask);
       renderControls();
     }
   });
+  window.setInterval(() => {
+    if (!devicesUi || devicesUi.busyCount() === 0) return;
+    patchSubAgentCards(chatView, devicesUi.snapshot().tasks, stopRemoteTask);
+  }, 1000);
 
   function memBar(label: string, usedMb: number | null, totalGb: number | null, note: string): HTMLElement {
     const used = usedMb === null ? null : usedMb / 1024;

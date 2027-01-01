@@ -90,6 +90,7 @@ contextBridge.exposeInMainWorld('lmx', {
   devicesUnload: (id: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesUnload', id),
   devicesDownload: (id: string, catalogKey: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesDownload', id, catalogKey),
   devicesCancelDownload: (id: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesCancelDownload', id),
+  devicesStopTask: (taskId: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesStopTask', taskId),
   devicesImportDistragent: (): Promise<unknown> => ipcRenderer.invoke('lmx:devicesImportDistragent'),
   filePath: (f: File): string => { try { return webUtils.getPathForFile(f); } catch { return ''; } },
 });

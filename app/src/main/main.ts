@@ -1452,6 +1452,10 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
       return devices().cancelDownload(id);
     });
+    ipcMain.handle('lmx:devicesStopTask', (e, taskId: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof taskId !== 'string') return null;
+      return devices().stopTask(taskId);
+    });
     ipcMain.handle('lmx:devicesImportDistragent', (e) => (fromOurUI(e.senderFrame?.url) ? devices().importFromDistragent() : null));
 
     ipcMain.handle('lmx:setIcon', (e, dataUrl: unknown) => {

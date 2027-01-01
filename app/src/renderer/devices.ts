@@ -529,6 +529,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       d.hostLabel || '',
       STATUS_LABEL[d.status] ?? d.status,
       loadedNice ? `Running ${loadedNice}` : addr,
+      loaded && d.lastTokS ? `${fmt(d.lastTokS, 1)} tok/s` : '',
     ].filter(Boolean).join(' · ');
 
     const headerActs = h('div', { class: 'row-acts' },
@@ -623,12 +624,6 @@ export function createDevicesSection(deps: DevicesUiDeps) {
             : 'Automatically enables speculative drafting when a drafter is present on this device.',
         turboSw,
       ),
-      d.activeTasks.length
-        ? h('div', { class: 'set-note dev-active-note' },
-            h('span', { class: 'spinner-xs' }),
-            h('span', null, d.activeTasks.map((t) => `${t.id}: ${t.prompt}`).join(' · ')),
-          )
-        : null,
       d.error
         ? h('div', { class: 'set-note dev-err-note' }, icon('alert', 14), d.error)
         : null,
@@ -655,7 +650,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       loadedModel: d.loadedModel,
       availableModels: d.availableModels,
       hardware: d.hardware,
-      activeTasks: d.activeTasks,
+      lastTokS: d.lastTokS ?? null,
       error: d.error,
       busy: busyIds.has(d.id),
       hasDl: Boolean(d.download),

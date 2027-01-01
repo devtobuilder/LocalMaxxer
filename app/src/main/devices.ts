@@ -119,9 +119,12 @@ export interface DelegateTaskView {
   deviceName: string;
   model: string;
   prompt: string;
+  thinking: string;
+  output: string;
   status: 'running' | 'done' | 'error';
   startedAt: number;
   finishedAt?: number;
+  tokS?: number;
   error?: string;
 }
 
@@ -132,6 +135,7 @@ export interface DeviceView extends DeviceRecord {
   hardware: DeviceHardware;
   activeTasks: DelegateTaskView[];
   download: DeviceDownloadState | null;
+  lastTokS?: number;
   error: string | null;
 }
 
@@ -170,6 +174,7 @@ interface RuntimeEntry {
   lmxVariant: string | null;
   download: DeviceDownloadState | null;
   dlCtrl: DownloadController | null;
+  lastTokS?: number;
 }
 
 const DEFAULT_LMX_BIN = '$HOME/.local/share/ai-workbench/lmx/lmx-engine';
@@ -318,16 +323,17 @@ class LmxRemoteClient extends EventEmitter {
       turbo: boolean;
       maxTokens: number;
       messages: Array<{ role: string; content: string }>;
+      onDelta?: (d: { think: boolean; text: string; count?: number; redo?: boolean }) => void;
     },
     signal?: AbortSignal,
     timeoutMs = 240_000,
-  ): Promise<{ text: string; tokS?: number }> {
+  ): Promise<{ text: string; thinking: string; tokS?: number }> {
     const id = `g${this.nextReq++}`;
     return new Promise((resolve, reject) => {
       let text = '';
       let thinking = '';
       let done = false;
-      const finish = (err: Error | null, res?: { text: string; tokS?: number }) => {
+      const finish = (err: Error | null, res?: { text: string; thinking: string; tokS?: number }) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
@@ -346,13 +352,21 @@ class LmxRemoteClient extends EventEmitter {
         const t = String(m.type ?? '');
         if (t === 'tokens') {
           const chunk = typeof m.text === 'string' ? m.text : '';
-          if (m.redo) text = chunk;
-          else if (m.think) thinking += chunk;
-          else text += chunk;
+          const cnt = typeof m.count === 'number' && m.count > 0 ? m.count : (chunk ? 1 : 0);
+          if (m.redo) {
+            text = chunk;
+            opts.onDelta?.({ think: false, text: chunk, count: 0, redo: true });
+          } else if (m.think) {
+            thinking += chunk;
+            if (chunk || cnt) opts.onDelta?.({ think: true, text: chunk, count: cnt });
+          } else {
+            text += chunk;
+            if (chunk || cnt) opts.onDelta?.({ think: false, text: chunk, count: cnt });
+          }
         } else if (t === 'done') {
           const stats = m.stats as { tok_s?: number } | undefined;
           const out = text.trim() || thinking.trim() || '(empty response)';
-          finish(null, { text: out, tokS: typeof stats?.tok_s === 'number' ? stats.tok_s : undefined });
+          finish(null, { text: out, thinking: thinking.trim(), tokS: typeof stats?.tok_s === 'number' ? stats.tok_s : undefined });
         } else if (t === 'error') {
           finish(new Error(String(m.message ?? 'Remote lmx-engine generation failed')));
         }
@@ -376,7 +390,7 @@ class LmxRemoteClient extends EventEmitter {
         model: opts.model,
         context: opts.context,
         turbo: opts.turbo,
-        effort: 'off',
+        effort: 'low',
         max_tokens: opts.maxTokens,
         messages: opts.messages,
       };
@@ -402,7 +416,6 @@ class LmxRemoteClient extends EventEmitter {
 }
 
 interface DelegateTaskInternal extends DelegateTaskView {
-  output: string;
   promise: Promise<void>;
   abort: AbortController;
 }
@@ -655,6 +668,158 @@ function httpJson(
   });
 }
 
+function httpStreamChat(
+  urlStr: string,
+  opts: {
+    headers?: Record<string, string>;
+    body: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    onDelta: (d: { think: boolean; text: string }) => void;
+  },
+): Promise<{ text: string; thinking: string; tokS?: number }> {
+  return new Promise((resolve, reject) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(urlStr);
+    } catch {
+      reject(new Error(`Invalid URL: ${urlStr}`));
+      return;
+    }
+    const mod = parsed.protocol === 'https:' ? https : http;
+    const headers: Record<string, string> = {
+      ...(opts.headers ?? {}),
+      'Content-Type': 'application/json',
+      'Content-Length': String(Buffer.byteLength(opts.body, 'utf8')),
+      Accept: 'text/event-stream, application/json',
+    };
+    let text = '';
+    let thinking = '';
+    let tokS: number | undefined;
+    let settled = false;
+    const finish = (err: Error | null) => {
+      if (settled) return;
+      settled = true;
+      opts.signal?.removeEventListener('abort', onAbort);
+      if (err) reject(err);
+      else resolve({ text: text.trim() || thinking.trim() || '(empty response)', thinking: thinking.trim(), tokS });
+    };
+
+    const req = mod.request(parsed, { method: 'POST', headers, timeout: opts.timeoutMs ?? 240_000 }, (res) => {
+      const code = res.statusCode ?? 0;
+      const ctype = String(res.headers['content-type'] ?? '');
+      if (code < 200 || code >= 300) {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => finish(new Error(`HTTP ${code}: ${Buffer.concat(chunks).toString('utf8').slice(0, 240)}`)));
+        return;
+      }
+      if (!ctype.includes('text/event-stream')) {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          try {
+            const j = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+              choices?: Array<{ message?: { content?: string; reasoning_content?: string } }>;
+              timings?: { predicted_per_second?: number };
+            };
+            const msg = j?.choices?.[0]?.message;
+            if (msg?.reasoning_content) {
+              thinking = msg.reasoning_content;
+              opts.onDelta({ think: true, text: thinking });
+            }
+            if (msg?.content) {
+              text = msg.content;
+              opts.onDelta({ think: false, text });
+            }
+            if (typeof j?.timings?.predicted_per_second === 'number') tokS = j.timings.predicted_per_second;
+          } catch {}
+          finish(null);
+        });
+        return;
+      }
+
+      let buf = '';
+      let inThinkTag = false;
+      const pushContent = (raw: string) => {
+        // Split inline <think>...</think> tags if server embeds them in content
+        let rest = raw;
+        while (rest.length > 0) {
+          if (!inThinkTag) {
+            const open = rest.indexOf('<think>');
+            if (open < 0) {
+              text += rest;
+              opts.onDelta({ think: false, text: rest });
+              break;
+            }
+            if (open > 0) {
+              const before = rest.slice(0, open);
+              text += before;
+              opts.onDelta({ think: false, text: before });
+            }
+            inThinkTag = true;
+            rest = rest.slice(open + 7);
+          } else {
+            const close = rest.indexOf('</think>');
+            if (close < 0) {
+              thinking += rest;
+              opts.onDelta({ think: true, text: rest });
+              break;
+            }
+            if (close > 0) {
+              const chunk = rest.slice(0, close);
+              thinking += chunk;
+              opts.onDelta({ think: true, text: chunk });
+            }
+            inThinkTag = false;
+            rest = rest.slice(close + 8);
+          }
+        }
+      };
+
+      res.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const lines = buf.split(/\r?\n/);
+        buf = lines.pop() ?? '';
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const data = trimmed.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          try {
+            const j = JSON.parse(data) as {
+              choices?: Array<{ delta?: { content?: string; reasoning_content?: string; reasoning?: string } }>;
+              timings?: { predicted_per_second?: number };
+            };
+            const delta = j?.choices?.[0]?.delta;
+            const rChunk = delta?.reasoning_content ?? delta?.reasoning;
+            if (typeof rChunk === 'string' && rChunk) {
+              thinking += rChunk;
+              opts.onDelta({ think: true, text: rChunk });
+            }
+            if (typeof delta?.content === 'string' && delta.content) {
+              pushContent(delta.content);
+            }
+            if (typeof j?.timings?.predicted_per_second === 'number') tokS = j.timings.predicted_per_second;
+          } catch {}
+        }
+      });
+      res.on('end', () => finish(null));
+      res.on('error', (err) => finish(err));
+    });
+
+    const onAbort = () => req.destroy(new Error('Aborted'));
+    if (opts.signal) {
+      if (opts.signal.aborted) { req.destroy(new Error('Aborted')); finish(new Error('Aborted')); return; }
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    req.on('timeout', () => req.destroy(new Error('Request timed out')));
+    req.on('error', (err) => finish(err));
+    req.write(opts.body);
+    req.end();
+  });
+}
+
 function normalizeHttpBase(raw: string): string {
   const s = raw.trim().replace(/\/+$/, '');
   if (!s) return '';
@@ -772,9 +937,12 @@ export class DeviceManager extends EventEmitter {
       deviceName: t.deviceName,
       model: t.model,
       prompt: t.prompt,
+      thinking: t.thinking,
+      output: t.output,
       status: t.status,
       startedAt: t.startedAt,
       finishedAt: t.finishedAt,
+      tokS: t.tokS,
       error: t.error,
     };
   }
@@ -799,6 +967,7 @@ export class DeviceManager extends EventEmitter {
         hardware: r.hardware,
         activeTasks,
         download: r.download ? { ...r.download } : null,
+        lastTokS: r.lastTokS,
         error: r.error,
       };
     });
@@ -2376,6 +2545,18 @@ export class DeviceManager extends EventEmitter {
     return n;
   }
 
+  stopTask(taskId: string): DevicesSnapshot {
+    const t = this.tasks.get(taskId);
+    if (t && t.status === 'running') {
+      t.abort.abort();
+      t.status = 'error';
+      t.error = 'Stopped by user';
+      t.finishedAt = Date.now();
+      this.notify();
+    }
+    return this.snapshot();
+  }
+
   private startBackgroundTask(d: DeviceRecord, prompt: string, system?: string, maxTokens?: number): DelegateTaskInternal {
     const r = this.ensureRuntime(d.id);
     const ep = this.endpointFor(d)!;
@@ -2398,7 +2579,7 @@ export class DeviceManager extends EventEmitter {
       messages,
       temperature: 0.4,
       max_tokens: maxTok,
-      stream: false,
+      stream: true,
     });
 
     const task: DelegateTaskInternal = {
@@ -2406,12 +2587,33 @@ export class DeviceManager extends EventEmitter {
       deviceId: d.id,
       deviceName: d.name,
       model,
-      prompt: prompt.slice(0, 140),
+      prompt: prompt.slice(0, 400),
+      thinking: '',
+      output: '',
       status: 'running',
       startedAt: Date.now(),
-      output: '',
       abort,
       promise: Promise.resolve(),
+    };
+
+    let lastPush = 0;
+    let firstTokAt = 0;
+    let tokCount = 0;
+    const pushDelta = (addedToks = 0) => {
+      if (addedToks > 0) {
+        if (!firstTokAt) firstTokAt = Date.now();
+        tokCount += addedToks;
+        const dt = (Date.now() - firstTokAt) / 1000;
+        if (dt >= 0.4 && tokCount >= 4) {
+          task.tokS = Math.round((tokCount / dt) * 10) / 10;
+          r.lastTokS = task.tokS;
+        }
+      }
+      const now = Date.now();
+      if (now - lastPush >= 150) {
+        lastPush = now;
+        this.notify();
+      }
     };
 
     task.promise = (async () => {
@@ -2425,33 +2627,49 @@ export class DeviceManager extends EventEmitter {
               turbo: d.turbo !== false,
               maxTokens: maxTok,
               messages,
+              onDelta: (delta) => {
+                if (delta.redo) task.output = delta.text;
+                else if (delta.think) task.thinking += delta.text;
+                else task.output += delta.text;
+                pushDelta(delta.count ?? 0);
+              },
             },
             abort.signal,
             240_000,
           );
           task.output = out.text;
+          task.thinking = out.thinking;
+          if (out.tokS && out.tokS > 0) {
+            task.tokS = Math.round(out.tokS * 10) / 10;
+            r.lastTokS = task.tokS;
+          }
         } else {
-          const res = await httpJson(`${ep.baseUrl}/chat/completions`, {
-            method: 'POST',
+          const out = await httpStreamChat(`${ep.baseUrl}/chat/completions`, {
             headers: ep.headers,
             body,
             timeoutMs: 240_000,
             signal: abort.signal,
+            onDelta: (delta) => {
+              if (delta.think) task.thinking += delta.text;
+              else task.output += delta.text;
+              pushDelta(delta.text ? 1 : 0);
+            },
           });
-          if (res.status < 200 || res.status >= 300) {
-            throw new Error(`HTTP ${res.status}: ${res.body.slice(0, 240)}`);
+          task.output = out.text;
+          task.thinking = out.thinking;
+          if (out.tokS && out.tokS > 0) {
+            task.tokS = Math.round(out.tokS * 10) / 10;
+            r.lastTokS = task.tokS;
           }
-          const j = res.json as { choices?: Array<{ message?: { content?: string; reasoning_content?: string } }> } | null;
-          const msg = j?.choices?.[0]?.message;
-          const content = (msg?.content ?? '').trim() || (msg?.reasoning_content ?? '').trim();
-          task.output = content || '(empty response)';
         }
         task.status = 'done';
         task.finishedAt = Date.now();
       } catch (e) {
-        task.error = e instanceof Error ? e.message : String(e);
-        task.status = 'error';
-        task.finishedAt = Date.now();
+        if (task.status === 'running') {
+          task.error = e instanceof Error ? e.message : String(e);
+          task.status = 'error';
+          task.finishedAt = Date.now();
+        }
       } finally {
         this.notify();
       }
@@ -2566,14 +2784,14 @@ export class DeviceManager extends EventEmitter {
       await Promise.race([task.promise, new Promise<void>((res) => setTimeout(res, timeoutSec * 1000))]);
       const secs = (((task.finishedAt ?? Date.now()) - task.startedAt) / 1000).toFixed(1);
       if (task.status === 'done') {
-        return { ok: true, title: `${d.name} answered (${secs}s)`, text: `[${d.name} · ${task.model} · ${secs}s]\n${task.output}` };
+        return { ok: true, title: `${d.name} · ${task.id} (${secs}s)`, text: `[${d.name} · ${task.model} · ${secs}s]\n${task.output}` };
       }
       if (task.status === 'error') {
-        return { ok: false, title: `${d.name} failed`, text: task.error ?? 'Remote device error' };
+        return { ok: false, title: `${d.name} · ${task.id} failed`, text: task.error ?? 'Remote device error' };
       }
       return {
         ok: false,
-        title: `${d.name} still running`,
+        title: `${d.name} · ${task.id} still running`,
         text: `Task ${task.id} is still running after ${timeoutSec}s. Call delegate(action="wait", task="${task.id}") to collect it.`,
       };
     }

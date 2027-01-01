@@ -176,6 +176,7 @@ export interface LmxBridge {
   devicesUnload(id: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
   devicesDownload(id: string, catalogKey: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
   devicesCancelDownload(id: string): Promise<DevicesSnapshot | null>;
+  devicesStopTask(taskId: string): Promise<DevicesSnapshot | null>;
   devicesImportDistragent(): Promise<{ ok: boolean; imported: number; error?: string; snapshot: DevicesSnapshot } | null>;
 }
 
@@ -274,9 +275,12 @@ export interface DelegateTaskView {
   deviceName: string;
   model: string;
   prompt: string;
+  thinking: string;
+  output: string;
   status: 'running' | 'done' | 'error';
   startedAt: number;
   finishedAt?: number;
+  tokS?: number;
   error?: string;
 }
 
@@ -287,6 +291,7 @@ export interface DeviceView extends DeviceRecord {
   hardware: DeviceHardware;
   activeTasks: DelegateTaskView[];
   download: DeviceDownloadState | null;
+  lastTokS?: number;
   error: string | null;
 }
 
