@@ -3971,12 +3971,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   async function consultCloudSupervisor(chat: Chat, triggerReason: string, manual: boolean): Promise<'steered' | 'paused' | 'failed'> {
     if (!chat.autonomous || supBusy) return 'failed';
     const cur = activeStage(chat.autonomous);
-    if (cur) {
-      cur.zeroEditRollovers = 0;
-      cur.sameTestFailRollovers = 0;
-      cur.rolloversWithoutNewBest = 0;
-      cur.rolloversSinceSupervisor = 0;
-    }
     const req = buildSupervisorRequest(chat, chat.autonomous, triggerReason, manual);
     if (!cur || !req) return 'failed';
 
@@ -4525,12 +4519,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       chat.autonomous = recordRolloverTelemetry(applyStepHarvestToProject(chat.autonomous, harvest), harvest, steps, msg.text);
       chat.autonomous.totalRollovers += 1;
       const cur = activeStage(chat.autonomous);
-    if (cur) {
-      cur.zeroEditRollovers = 0;
-      cur.sameTestFailRollovers = 0;
-      cur.rolloversWithoutNewBest = 0;
-      cur.rolloversSinceSupervisor = 0;
-    }
       if (cur) cur.rollovers += 1;
       void saveAutonomousToDisk(chat);
       renderProjectBar();
