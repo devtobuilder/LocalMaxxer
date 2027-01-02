@@ -7,6 +7,7 @@ import {
   delegateTaskId,
   isSubAgentStep,
   patchSubAgentCard,
+  patchSubAgentCards,
   patchToolGroup,
   patchToolRow,
   subAgentCard,
@@ -450,20 +451,28 @@ function buildMessagePart(m: RemoteMsg, idx: number, chatId: string): Part {
     };
   }
 
-  const sig = JSON.stringify({
-    live: m.live,
-    cancelled: m.cancelled,
-    textLen: m.text.length,
-    textTail: m.text.slice(-160),
-    rLen: m.reasoning?.length ?? 0,
-    thinkMs: m.thinkMs,
-    plan: m.plan,
-    stats: m.stats,
-    steps: (m.steps ?? []).length,
-    lastStep: m.steps?.length ? stepSig(m.steps[m.steps.length - 1]) : '',
-    wait: m.live ? snap?.wait : null,
-    streamingText: m.live ? Boolean(snap?.streamingText) : false,
-  });
+    const delegateSig = (m.steps ?? [])
+      .filter(isSubAgentStep)
+      .map((s) => {
+        const t = findDelegateTask(s);
+        return t ? `${t.id}:${t.status}:${t.thinking.length}:${t.output.length}:${t.prefillRead ?? 0}` : (delegateTaskId(s) ?? '');
+      })
+      .join('|');
+    const sig = JSON.stringify({
+      live: m.live,
+      cancelled: m.cancelled,
+      textLen: m.text.length,
+      textTail: m.text.slice(-160),
+      rLen: m.reasoning?.length ?? 0,
+      thinkMs: m.thinkMs,
+      plan: m.plan,
+      stats: m.stats,
+      steps: (m.steps ?? []).length,
+      lastStep: m.steps?.length ? stepSig(m.steps[m.steps.length - 1]) : '',
+      wait: m.live ? snap?.wait : null,
+      streamingText: m.live ? Boolean(snap?.streamingText) : false,
+      delegateSig,
+    });
 
   const patchAssistant = (el: HTMLElement) => {
     const thinkSlot = el.querySelector<HTMLElement>('.think-slot');
@@ -930,6 +939,9 @@ function renderApp() {
       if (!m.auto) parts.push(buildMessagePart(m, idx, chatId));
     });
     settle(msgsEl!, parts);
+    if (snap.delegateTasks?.length) {
+      patchSubAgentCards(msgsEl!, snap.delegateTasks);
+    }
   }
 
   if (transcriptEl && wasAtBottom) {
