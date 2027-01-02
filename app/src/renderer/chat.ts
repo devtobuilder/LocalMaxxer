@@ -387,6 +387,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return out;
     };
     const visibleMsgs = c && !c.jobId ? c.messages.filter((m) => !m.auto).slice(-24) : [];
+    const lastStats = c && !c.jobId ? [...c.messages].reverse().find((x) => x.role === 'assistant' && x.stats)?.stats : undefined;
     const activeChat = c && !c.jobId ? {
       id: c.id,
       title: c.title || 'New chat',
@@ -394,6 +395,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       summary: c.summary ? c.summary.slice(0, 1200) : undefined,
       summaryUpTo: undefined,
       ctxUsed: c.ctxUsed ?? 0,
+      ctxParts: lastStats?.parts,
+      cacheReusePct: lastStats?.prompt_tokens ? Math.round((100 * (lastStats.prefilled_tokens ?? 0)) / Math.max(1, lastStats.prompt_tokens)) : undefined,
       autoMode: Boolean(c.autoMode),
       autonomous: c.autonomous,
       progressMarkdown: c.autonomous ? renderProgressMarkdown(c.autonomous) : undefined,
@@ -481,6 +484,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       const cur = target?.autonomous ? activeStage(target.autonomous) : null;
       if (target && target.autonomous && !active && !supBusy) {
         void consultCloudSupervisor(target, `Remote supervisor review requested on ${cur?.id ?? 'active stage'}`, true);
+      }
+    } else if (action.type === 'compact') {
+      const target = byId(action.chatId);
+      if (target && !active && target.messages.length > 1) {
+        compact(target);
       }
     } else if (action.type === 'send_message' && typeof action.text === 'string' && action.text.trim()) {
       if (view !== 'chat') showView('chat');

@@ -35,7 +35,8 @@ export type RemoteAction =
   | { type: 'pause_autonomous'; chatId?: string }
   | { type: 'resume_autonomous'; chatId?: string }
   | { type: 'ask_supervisor'; chatId?: string }
-  | { type: 'toggle_autonomous'; on: boolean };
+  | { type: 'toggle_autonomous'; on: boolean }
+  | { type: 'compact'; chatId?: string };
 
 export interface RemoteDesktopSnapshot {
   updatedAt: number;
@@ -703,6 +704,8 @@ export class RemoteWebServer {
         action = { type: 'ask_supervisor', chatId: typeof body?.chatId === 'string' ? body.chatId : undefined };
       } else if (type === 'toggle_autonomous') {
         action = { type: 'toggle_autonomous', on: Boolean(body?.on) };
+      } else if (type === 'compact') {
+        action = { type: 'compact', chatId: typeof body?.chatId === 'string' ? body.chatId : undefined };
       }
 
       if (!action) {
