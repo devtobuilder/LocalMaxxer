@@ -84,5 +84,9 @@ contextBridge.exposeInMainWorld('lmx', {
   copyImage: (p: string): Promise<boolean> => ipcRenderer.invoke('lmx:copyImage', p),
   videoWorkspace: (id: string): Promise<string | null> => ipcRenderer.invoke('lmx:videoWorkspace', id),
   deleteVideo: (req: { files: string[]; folder?: string }): Promise<number> => ipcRenderer.invoke('lmx:deleteVideo', req),
+  supervisorStatus: (refresh?: boolean): Promise<unknown> => ipcRenderer.invoke('lmx:supervisorStatus', Boolean(refresh)),
+  supervisorConfig: (patch?: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:supervisorConfig', patch ?? null),
+  supervisorTest: (provider?: string): Promise<unknown> => ipcRenderer.invoke('lmx:supervisorTest', provider ?? null),
+  supervisorReview: (req: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:supervisorReview', req),
   filePath: (f: File): string => { try { return webUtils.getPathForFile(f); } catch { return ''; } },
 });

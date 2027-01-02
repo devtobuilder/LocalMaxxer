@@ -170,6 +170,110 @@ export interface LmxBridge {
   blobPut(id: string, data: string): Promise<boolean>;
   blobGet(id: string): Promise<string | null>;
   blobDrop(ids: string[]): Promise<boolean>;
+  supervisorStatus(refresh?: boolean): Promise<SupervisorStatus | null>;
+  supervisorConfig(patch?: Partial<SupervisorConfig>): Promise<SupervisorStatus | null>;
+  supervisorTest(provider?: SupervisorProvider): Promise<{ ok: boolean; provider: SupervisorProvider; label: string; ms: number; message: string } | null>;
+  supervisorReview(req: SupervisorReviewRequest): Promise<SupervisorAdviceResult | null>;
+}
+
+export type SupervisorMode = 'off' | 'on_stuck';
+export type SupervisorProvider = 'gemini' | 'openai';
+export type SupervisorEffort = 'low' | 'medium' | 'high';
+
+export interface SupervisorConfig {
+  mode: SupervisorMode;
+  provider: SupervisorProvider;
+  effort: SupervisorEffort;
+  fallback: boolean;
+  zeroEditThreshold: number;
+  sameTestThreshold: number;
+  rolloverThreshold: number;
+  maxCallsPerStage: number;
+  cooldownRollovers: number;
+  timeoutSec: number;
+  geminiModel: string;
+  openaiModel: string;
+}
+
+export interface SupervisorProviderStatus {
+  id: SupervisorProvider;
+  label: string;
+  planLabel: string;
+  cli: string;
+  installed: boolean;
+  binPath: string | null;
+  modelId: string;
+  authenticated: boolean | null;
+  usageLines: string[];
+  statusText: string;
+  degraded: boolean;
+  retryAt: string | null;
+  error: string | null;
+}
+
+export interface SupervisorCallLog {
+  ts: string;
+  provider: SupervisorProvider;
+  effort: SupervisorEffort;
+  stageId: string;
+  trigger: string;
+  ok: boolean;
+  ms: number;
+  summary: string;
+}
+
+export interface SupervisorStatus {
+  config: SupervisorConfig;
+  ready: boolean;
+  totalCalls: number;
+  recentCalls: SupervisorCallLog[];
+  providers: {
+    gemini: SupervisorProviderStatus;
+    openai: SupervisorProviderStatus;
+  };
+}
+
+export interface SupervisorTurnSnapshot {
+  index: number;
+  text: string;
+  edits: number;
+  reads: number;
+  cmds: number;
+  editedFiles: string[];
+  testLines: string[];
+}
+
+export interface SupervisorReviewRequest {
+  goal: string;
+  stageId: string;
+  stageTitle: string;
+  stageObjective: string;
+  stageVerification?: string;
+  triggerReason: string;
+  cwd?: string;
+  rollovers: number;
+  zeroEditRollovers: number;
+  sameTestFailRollovers: number;
+  recentTurns: SupervisorTurnSnapshot[];
+  deadEnds: string[];
+  decisions: string[];
+  priorAdvice?: string;
+  manual?: boolean;
+}
+
+export interface SupervisorAdviceResult {
+  ok: boolean;
+  provider: SupervisorProvider;
+  providerLabel: string;
+  effort: SupervisorEffort;
+  diagnosis: string;
+  directive: string;
+  action: 'steer' | 'pause_for_user';
+  addDeadEnds: string[];
+  ms: number;
+  error?: string;
+  quotaDegraded?: boolean;
+  retryAt?: string | null;
 }
 
 export interface AgentSettings {

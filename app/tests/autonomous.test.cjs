@@ -253,3 +253,79 @@ test('compact.ts plainNotes preserves edited files and shell outputs for fallbac
   assert.match(notes, /docs\/memory-map\.md/);
   assert.match(notes, /0x80025C00/);
 });
+
+test('tracks zero-edit and identical-test-failure rollovers and persists Cloud Supervisor advice across rollovers', async () => {
+  const auto = await loadAutonomous();
+  let state = auto.setProjectStages(
+    auto.createInitialProjectState('chat_sup', 'Verify MIPS opcode suite'),
+    [
+      { title: 'Opcode verification', objective: 'Pass all 61 opcode tests', verification: 'cargo test --workspace' },
+      { title: 'HLE runtime', objective: 'Implement OS stubs', verification: 'cargo test -p n64-hle' },
+    ],
+  );
+
+  const policy = {
+    mode: 'on_stuck',
+    zeroEditThreshold: 3,
+    sameTestThreshold: 3,
+    rolloverThreshold: 6,
+    maxCallsPerStage: 2,
+    cooldownRollovers: 3,
+  };
+
+  const readOnlySteps = [
+    { t: 'tool', turn: 0, name: 'read', kind: 'read', status: 'done', path: 'crates/s7-opcodes/src/asm.rs' },
+    { t: 'tool', turn: 1, name: 'shell', kind: 'exec', status: 'done', args: { command: 'cargo test -p s7-opcodes' }, detail: 'test result: FAILED. 40 passed; 21 failed; 0 ignored' },
+  ];
+  const readOnlyHarvest = auto.harvestStepProgress(readOnlySteps);
+
+  // Rollover 1 & 2: below threshold
+  state = auto.recordRolloverTelemetry(state, readOnlyHarvest, readOnlySteps);
+  assert.equal(auto.shouldEscalateToSupervisor(state, policy).shouldEscalate, false);
+  state = auto.recordRolloverTelemetry(state, readOnlyHarvest, readOnlySteps);
+  assert.equal(auto.shouldEscalateToSupervisor(state, policy).shouldEscalate, false);
+
+  // Rollover 3: triggers escalation on 3 consecutive zero-edit rollovers
+  state = auto.recordRolloverTelemetry(state, readOnlyHarvest, readOnlySteps);
+  const trigger = auto.shouldEscalateToSupervisor(state, policy);
+  assert.equal(trigger.shouldEscalate, true);
+  assert.match(trigger.reason, /3 consecutive rollovers with 0 file edits/);
+
+  // Off mode never triggers
+  assert.equal(auto.shouldEscalateToSupervisor(state, { ...policy, mode: 'off' }).shouldEscalate, false);
+
+  // Apply supervisor advice: resets counters, persists into system note, rollover summary, and PROGRESS.md
+  state = auto.applySupervisorAdviceToProject(state, {
+    stageId: 'S1',
+    provider: 'gemini',
+    providerLabel: 'Gemini Plan',
+    diagnosis: 'Agent is re-reading all 5 test files before editing.',
+    directive: 'Edit asm.rs first and run cargo test -p s7-opcodes asm immediately.',
+    action: 'steer',
+    at: Date.now(),
+  }, ['Re-reading all 5 test files every rollover']);
+
+  assert.equal(state.stages[0].supervisorCalls, 1);
+  assert.equal(state.stages[0].zeroEditRollovers, 0);
+  assert.equal(state.deadEnds.includes('Re-reading all 5 test files every rollover'), true);
+  assert.match(auto.buildStageSystemNote(state), /ACTIVE CLOUD SUPERVISOR DIRECTIVE/);
+  assert.match(auto.buildStageSystemNote(state), /Edit asm\.rs first/);
+  assert.match(auto.buildStageRolloverSummary(state), /Active Cloud Supervisor directive/);
+  assert.match(auto.renderProgressMarkdown(state), /Active Cloud Supervisor Guidance/);
+
+  // Cooldown prevents immediate second escalation
+  state = auto.recordRolloverTelemetry(state, readOnlyHarvest, readOnlySteps);
+  state = auto.recordRolloverTelemetry(state, readOnlyHarvest, readOnlySteps);
+  assert.equal(auto.shouldEscalateToSupervisor(state, policy).shouldEscalate, false);
+
+  // Hydrate preserves supervisor telemetry & advice
+  const hydrated = auto.hydrateProjectState(JSON.parse(JSON.stringify(state)));
+  assert.equal(hydrated.lastSupervisorAdvice.directive, 'Edit asm.rs first and run cargo test -p s7-opcodes asm immediately.');
+  assert.equal(hydrated.stages[0].supervisorCalls, 1);
+
+  // Completing S1 clears S1's advice so S2 starts clean
+  const handoff = auto.parseStageHandoff('<stage_handoff>\nstatus: done\nsummary: All 61 opcode tests pass.\nverified: cargo test --workspace\n</stage_handoff>');
+  state = auto.applyHandoffToProject(state, handoff, readOnlyHarvest);
+  assert.equal(state.activeIndex, 1);
+  assert.equal(state.lastSupervisorAdvice, undefined);
+});
