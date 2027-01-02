@@ -61,6 +61,8 @@ interface RemoteSnapshot {
   ctxUsed: number;
   busy: boolean;
   wait?: { text: string; pct: number | null; sweep: boolean } | null;
+  compactBanner?: { kind: 'compacting' | 'cut' | 'near'; text: string } | null;
+  streamingText?: boolean;
   supBusy: boolean;
   supReady: boolean;
   autoModeOn: boolean;
@@ -247,7 +249,7 @@ function buildStepsParts(m: RemoteMsg): Part[] {
     }
     return -1;
   })();
-  const streamAt = m.live && !snap?.wait && lastNonEmptyIdx >= 0 && steps[lastNonEmptyIdx]?.t === 'text'
+  const streamAt = m.live && Boolean(snap?.streamingText) && !snap?.wait && lastNonEmptyIdx >= 0 && steps[lastNonEmptyIdx]?.t === 'text'
     ? lastNonEmptyIdx
     : -1;
   let run: Step[] = [];
@@ -327,7 +329,7 @@ function buildStepsParts(m: RemoteMsg): Part[] {
   flush();
 
   if (!want.length && m.text) {
-    const streaming = Boolean(m.live && !snap?.wait);
+    const streaming = Boolean(m.live && snap?.streamingText && !snap?.wait);
     const parsed = formatAutonomousDisplayText(m.text);
     if (parsed.visible) {
       want.push({
@@ -361,8 +363,8 @@ function buildStepsParts(m: RemoteMsg): Part[] {
     }
   }
 
-  // Exact desktop Plan card!
-  if (m.plan && (m.plan.items.length > 0 || m.plan.asking)) {
+  // Exact desktop Plan card: only shown on the active live turn (desktop removes completed plan cards)
+  if (m.live && m.plan && (m.plan.items.length > 0 || m.plan.asking)) {
     const waiting = Boolean(steps.some((s) => s.t === 'tool' && (s.status === 'ask' || s.status === 'question')));
     want.push(planPart({ state: m.plan, waits: waiting }));
   }
@@ -460,6 +462,7 @@ function buildMessagePart(m: RemoteMsg, idx: number, chatId: string): Part {
     steps: (m.steps ?? []).length,
     lastStep: m.steps?.length ? stepSig(m.steps[m.steps.length - 1]) : '',
     wait: m.live ? snap?.wait : null,
+    streamingText: m.live ? Boolean(snap?.streamingText) : false,
   });
 
   const patchAssistant = (el: HTMLElement) => {
@@ -667,11 +670,13 @@ let headTitleEl: HTMLElement | null = null;
 let ctxBtnEl: HTMLButtonElement | null = null;
 let transcriptEl: HTMLElement | null = null;
 let msgsEl: HTMLElement | null = null;
+let compactBarSlot: HTMLElement | null = null;
 let projectBarSlot: HTMLElement | null = null;
 let composeInput: HTMLTextAreaElement | null = null;
 let sendBtn: HTMLButtonElement | null = null;
 let modalSlot: HTMLElement | null = null;
 let lastProjectBarSig = '';
+let lastCompactBarSig = '';
 
 function mountShell() {
   if (appRoot) return;
@@ -725,6 +730,7 @@ function mountShell() {
 
   msgsEl = h('div', { class: 'msgs' });
   transcriptEl = h('div', { class: 'transcript' }, msgsEl);
+  compactBarSlot = h('div', null);
   projectBarSlot = h('div', null);
 
   composeInput = h('textarea', {
@@ -764,6 +770,7 @@ function mountShell() {
   }, icon('send', 16)) as HTMLButtonElement;
 
   const composer = h('div', { class: 'composer' },
+    compactBarSlot,
     projectBarSlot,
     h('div', { class: 'composer-box' }, composeInput, sendBtn),
   );
@@ -829,6 +836,32 @@ function renderApp() {
       c.stageLabel ? h('div', { class: 'remote-chat-item-sub' }, c.stageLabel) : null,
     ),
   ));
+
+  // Desktop compact-bar pill (live rolling over / compacting / context-full warning)
+  const cb = snap.compactBanner ?? null;
+  const cSig = cb ? `${cb.kind}:${cb.text}` : '';
+  if (cSig !== lastCompactBarSig) {
+    lastCompactBarSig = cSig;
+    if (!cb) {
+      clear(compactBarSlot!);
+    } else if (cb.kind === 'compacting') {
+      compactBarSlot!.replaceChildren(
+        h('div', { class: 'compact-bar' }, h('span', { class: 'spinner-sm' }), h('span', null, cb.text)),
+      );
+    } else {
+      compactBarSlot!.replaceChildren(
+        h('div', { class: 'compact-bar' },
+          icon(cb.kind === 'cut' ? 'alert' : 'info', 15),
+          h('span', { class: 'compact-text' }, cb.text),
+          h('button', {
+            class: 'btn btn-sm btn-primary',
+            type: 'button',
+            onclick: () => void postAction({ type: 'compact', chatId: active?.id }),
+          }, icon('compress', 14), cb.kind === 'cut' ? 'Compact and continue' : 'Compact chat'),
+        ),
+      );
+    }
+  }
 
   // Project bar (only re-render when stage state changes so taps never glitch)
   const pSig = proj ? `${active?.id}:${proj.phase}:${proj.activeIndex}:${proj.totalRollovers}:${proj.facts.length}:${snap.busy}:${snap.supBusy}:${stagesOpen}:${proj.lastNote ?? ''}` : '';
