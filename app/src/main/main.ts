@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, powerSaveBlocker, protocol, session, shell, systemPreferences } from 'electron';
+import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, powerSaveBlocker, protocol, safeStorage, session, shell, systemPreferences } from 'electron';
 import { readAttachment } from './attach.js';
 import { UpdateInfo, checkUpdate, installUpdate, version } from './update.js';
 import * as crypto from 'node:crypto';
@@ -25,6 +25,8 @@ import { VideoMaker, VideoToolResult } from './video';
 import { readProjectBrief, runVerification } from './verification';
 import { inspectWorkspaceBrief, loadProjectState, saveProjectState } from './projectState';
 import { CloudSupervisor, type SupervisorConfig, type SupervisorProvider, type SupervisorReviewRequest } from './cloudSupervisor';
+import { RemoteWebServer, type RemoteDesktopSnapshot, type RemoteServerConfig } from './remoteServer';
+import { RemoteTunnelManager, type SecretCodec, type TunnelConfig } from './remoteTunnel';
 
 runPendingWipe();
 
@@ -1502,6 +1504,100 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     const supervisor = new CloudSupervisor({
       dataFile: path.join(app.getPath('userData'), 'cloud-supervisor.json'),
     });
+    const secretCodec: SecretCodec | null = safeStorage.isEncryptionAvailable()
+      ? {
+          encrypt: (plain: string) => safeStorage.encryptString(plain),
+          decrypt: (buf: Buffer) => safeStorage.decryptString(buf),
+        }
+      : null;
+    const remoteServer = new RemoteWebServer({
+      dataFile: path.join(app.getPath('userData'), 'remote-access.json'),
+      uiRoot: UI_ROOT,
+      onAction: (action) => {
+        if (!win || win.isDestroyed()) return { ok: false, error: 'LocalMaxxer window is not ready.' };
+        toUI({ type: 'remote_action', action });
+        return { ok: true };
+      },
+      onStatusChange: () => {
+        toUI({ type: 'remote_status', status: { server: remoteServer.getStatus(), tunnel: remoteTunnel.getStatus() } });
+      },
+    });
+    const remoteTunnel = new RemoteTunnelManager({
+      dataFile: path.join(app.getPath('userData'), 'remote-tunnel.json'),
+      tokenFile: path.join(app.getPath('userData'), 'remote-tunnel-token.bin'),
+      codec: secretCodec,
+      onChange: () => {
+        toUI({ type: 'remote_status', status: { server: remoteServer.getStatus(), tunnel: remoteTunnel.getStatus() } });
+      },
+    });
+    const remoteSnapshotStatus = () => ({ server: remoteServer.getStatus(), tunnel: remoteTunnel.getStatus() });
+
+    ipcMain.handle('lmx:remoteStatus', (e) => (fromOurUI(e.senderFrame?.url) ? remoteSnapshotStatus() : null));
+    ipcMain.handle('lmx:remoteServerConfig', async (e, patch?: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      if (patch && typeof patch === 'object') {
+        await remoteServer.updateConfig(patch as Partial<RemoteServerConfig>);
+        if (!remoteServer.getStatus().enabled && remoteTunnel.getStatus().state !== 'stopped') {
+          remoteTunnel.stop();
+        }
+      }
+      return remoteSnapshotStatus();
+    });
+    ipcMain.handle('lmx:remoteSetPassword', (e, pw: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof pw !== 'string') return null;
+      remoteServer.setPassword(pw);
+      return remoteSnapshotStatus();
+    });
+    ipcMain.handle('lmx:remoteRevokeSessions', (e) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      remoteServer.revokeSessions();
+      return remoteSnapshotStatus();
+    });
+    ipcMain.handle('lmx:remoteTunnelConfig', (e, patch?: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      if (patch && typeof patch === 'object') remoteTunnel.updateConfig(patch as Partial<TunnelConfig>);
+      return remoteSnapshotStatus();
+    });
+    ipcMain.handle('lmx:remoteTunnelSetToken', (e, tok: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof tok !== 'string') return null;
+      remoteTunnel.setToken(tok);
+      return remoteSnapshotStatus();
+    });
+    ipcMain.handle('lmx:remoteTunnelStart', async (e) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      if (!remoteServer.isReadyForTunnel()) {
+        return { ok: false, error: 'Set a Remote Password or switch auth to Cloudflare Access before starting the tunnel.', ...remoteSnapshotStatus() };
+      }
+      if (!remoteServer.getStatus().listening) {
+        const started = await remoteServer.updateConfig({ enabled: true });
+        if (!started.listening) {
+          return { ok: false, error: started.error || 'Could not start local remote server.', ...remoteSnapshotStatus() };
+        }
+      }
+      const res = remoteTunnel.start(remoteServer.getStatus().port);
+      return { ok: res.ok, error: res.error, ...remoteSnapshotStatus() };
+    });
+    ipcMain.handle('lmx:remoteTunnelStop', (e) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      remoteTunnel.stop();
+      return { ok: true, ...remoteSnapshotStatus() };
+    });
+    ipcMain.handle('lmx:remotePublishSnapshot', (e, snap: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !snap || typeof snap !== 'object') return false;
+      remoteServer.publishSnapshot(snap as RemoteDesktopSnapshot);
+      return true;
+    });
+    app.on('before-quit', () => {
+      remoteTunnel.stop();
+      void remoteServer.stop();
+    });
+    if (remoteServer.getStatus().enabled) {
+      void remoteServer.start().then((res) => {
+        if (res.ok && remoteTunnel.getStatus().autoStart && remoteServer.isReadyForTunnel()) {
+          remoteTunnel.start(remoteServer.getStatus().port);
+        }
+      });
+    }
     ipcMain.handle('lmx:supervisorStatus', async (e, refresh?: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
       return refresh ? supervisor.refreshAuth(true) : supervisor.refreshAuth(false);

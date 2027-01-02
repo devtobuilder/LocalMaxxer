@@ -190,6 +190,60 @@ export interface LmxBridge {
   supervisorConfig(patch?: Partial<SupervisorConfig>): Promise<SupervisorStatus | null>;
   supervisorTest(provider?: SupervisorProvider): Promise<{ ok: boolean; provider: SupervisorProvider; label: string; ms: number; message: string } | null>;
   supervisorReview(req: SupervisorReviewRequest): Promise<SupervisorAdviceResult | null>;
+  remoteStatus(): Promise<RemoteAccessStatus | null>;
+  remoteServerConfig(patch?: Partial<RemoteServerConfig>): Promise<RemoteAccessStatus | null>;
+  remoteSetPassword(pw: string): Promise<RemoteAccessStatus | null>;
+  remoteRevokeSessions(): Promise<RemoteAccessStatus | null>;
+  remoteTunnelConfig(patch?: Partial<RemoteTunnelConfig>): Promise<RemoteAccessStatus | null>;
+  remoteTunnelSetToken(token: string): Promise<RemoteAccessStatus | null>;
+  remoteTunnelStart(): Promise<(RemoteAccessStatus & { ok?: boolean; error?: string }) | null>;
+  remoteTunnelStop(): Promise<(RemoteAccessStatus & { ok?: boolean }) | null>;
+  remotePublishSnapshot(snap: unknown): Promise<boolean>;
+}
+
+export type RemoteAuthMode = 'cloudflare_access' | 'password' | 'both';
+export type RemoteTunnelMode = 'named' | 'quick';
+
+export interface RemoteServerConfig {
+  enabled: boolean;
+  port: number;
+  authMode: RemoteAuthMode;
+  allowedEmails: string[];
+  allowLocalBypass: boolean;
+}
+
+export interface RemoteServerStatus extends RemoteServerConfig {
+  listening: boolean;
+  localUrl: string;
+  hasPassword: boolean;
+  readyForTunnel: boolean;
+  connectedClients: number;
+  error: string | null;
+}
+
+export interface RemoteTunnelConfig {
+  mode: RemoteTunnelMode;
+  customHostname: string;
+  autoStart: boolean;
+}
+
+export interface RemoteTunnelStatus extends RemoteTunnelConfig {
+  state: 'stopped' | 'starting' | 'running' | 'reconnecting' | 'error';
+  running: boolean;
+  url: string | null;
+  hasToken: boolean;
+  cloudflaredInstalled: boolean;
+  binaryPath: string | null;
+  pid: number | null;
+  startedAt: number | null;
+  reconnects: number;
+  error: string | null;
+  logs: Array<{ ts: string; level: string; text: string }>;
+}
+
+export interface RemoteAccessStatus {
+  server: RemoteServerStatus;
+  tunnel: RemoteTunnelStatus;
 }
 
 export type SupervisorMode = 'off' | 'on_stuck';
