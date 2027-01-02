@@ -4,17 +4,11 @@ import { streamMarkdown, endStream } from './stream.js';
 import {
   type Step,
   type ToolHandlers,
-  delegateTaskId,
-  isSubAgentStep,
-  patchSubAgentCard,
-  patchSubAgentCards,
   patchToolGroup,
   patchToolRow,
-  subAgentCard,
   toolGroup,
   toolRow,
 } from './agent.js';
-import type { DelegateTaskView } from './api.js';
 import { type Part, settle } from './parts.js';
 import { type PlanState, planPart } from './plan.js';
 import {
@@ -90,7 +84,6 @@ interface RemoteSnapshot {
     progressMarkdown?: string;
     messages: RemoteMsg[];
   } | null;
-  delegateTasks?: DelegateTaskView[];
 }
 
 interface AuthStatus {
@@ -232,12 +225,6 @@ function patchThinkSlot(slot: HTMLElement, m: RemoteMsg) {
 
 const stepSig = (s: Step) => JSON.stringify(s, (_k, v) => (typeof v === 'string' && v.length > 160 ? `${v.length}:${v.slice(0, 60)}:${v.slice(-60)}` : v));
 
-function findDelegateTask(step: Step): DelegateTaskView | null {
-  const tid = delegateTaskId(step);
-  if (!tid) return null;
-  return (snap?.delegateTasks ?? []).find((t) => t.id === tid) ?? null;
-}
-
 function buildStepsParts(m: RemoteMsg): Part[] {
   const want: Part[] = [];
   const steps = m.steps ?? [];
@@ -259,23 +246,12 @@ function buildStepsParts(m: RemoteMsg): Part[] {
   const flush = () => {
     if (!run.length) return;
     const r = run;
-    if (r.length === 1 && isSubAgentStep(r[0])) {
-      const s = r[0];
-      const task = findDelegateTask(s);
-      want.push({
-        key: `sa${runAt}`,
-        sig: `${stepSig(s)}:${task?.status ?? ''}:${task?.output?.length ?? 0}:${task?.thinking?.length ?? 0}`,
-        make: () => subAgentCard(s, task),
-        patch: (el) => patchSubAgentCard(el, s, task),
-      });
-    } else {
-      want.push({
-        key: `t${runAt}`,
-        sig: r.map(stepSig).join('\n'),
-        make: () => (r.length === 1 ? toolRow(r[0], noopToolHandlers) : toolGroup(r, noopToolHandlers, openToolGroups)),
-        patch: (el) => (r.length === 1 ? patchToolRow(el, r[0]) : patchToolGroup(el, r, noopToolHandlers)),
-      });
-    }
+    want.push({
+      key: `t${runAt}`,
+      sig: r.map(stepSig).join('\n'),
+      make: () => (r.length === 1 ? toolRow(r[0], noopToolHandlers) : toolGroup(r, noopToolHandlers, openToolGroups)),
+      patch: (el) => (r.length === 1 ? patchToolRow(el, r[0]) : patchToolGroup(el, r, noopToolHandlers)),
+    });
     run = [];
   };
 
@@ -316,15 +292,8 @@ function buildStepsParts(m: RemoteMsg): Part[] {
         });
       }
     } else if (s.t === 'tool') {
-      if (isSubAgentStep(s)) {
-        flush();
-        run = [s];
-        runAt = i;
-        flush();
-      } else {
-        if (!run.length) runAt = i;
-        run.push(s);
-      }
+      if (!run.length) runAt = i;
+      run.push(s);
     }
   });
   flush();
@@ -451,28 +420,20 @@ function buildMessagePart(m: RemoteMsg, idx: number, chatId: string): Part {
     };
   }
 
-    const delegateSig = (m.steps ?? [])
-      .filter(isSubAgentStep)
-      .map((s) => {
-        const t = findDelegateTask(s);
-        return t ? `${t.id}:${t.status}:${t.thinking.length}:${t.output.length}:${t.prefillRead ?? 0}` : (delegateTaskId(s) ?? '');
-      })
-      .join('|');
-    const sig = JSON.stringify({
-      live: m.live,
-      cancelled: m.cancelled,
-      textLen: m.text.length,
-      textTail: m.text.slice(-160),
-      rLen: m.reasoning?.length ?? 0,
-      thinkMs: m.thinkMs,
-      plan: m.plan,
-      stats: m.stats,
-      steps: (m.steps ?? []).length,
-      lastStep: m.steps?.length ? stepSig(m.steps[m.steps.length - 1]) : '',
-      wait: m.live ? snap?.wait : null,
-      streamingText: m.live ? Boolean(snap?.streamingText) : false,
-      delegateSig,
-    });
+  const sig = JSON.stringify({
+    live: m.live,
+    cancelled: m.cancelled,
+    textLen: m.text.length,
+    textTail: m.text.slice(-160),
+    rLen: m.reasoning?.length ?? 0,
+    thinkMs: m.thinkMs,
+    plan: m.plan,
+    stats: m.stats,
+    steps: (m.steps ?? []).length,
+    lastStep: m.steps?.length ? stepSig(m.steps[m.steps.length - 1]) : '',
+    wait: m.live ? snap?.wait : null,
+    streamingText: m.live ? Boolean(snap?.streamingText) : false,
+  });
 
   const patchAssistant = (el: HTMLElement) => {
     const thinkSlot = el.querySelector<HTMLElement>('.think-slot');
@@ -939,9 +900,6 @@ function renderApp() {
       if (!m.auto) parts.push(buildMessagePart(m, idx, chatId));
     });
     settle(msgsEl!, parts);
-    if (snap.delegateTasks?.length) {
-      patchSubAgentCards(msgsEl!, snap.delegateTasks);
-    }
   }
 
   if (transcriptEl && wasAtBottom) {

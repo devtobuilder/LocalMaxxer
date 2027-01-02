@@ -420,12 +420,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         };
       }),
     } : null;
-    const delegateTasks = (devicesUi?.snapshot().tasks ?? []).slice(-12).map((t) => ({
-      ...t,
-      prompt: t.prompt.length > 300 ? `${t.prompt.slice(0, 300)}…` : t.prompt,
-      thinking: t.thinking.length > 600 ? `${t.thinking.slice(0, 600)}…` : t.thinking,
-      output: t.output.length > 1500 ? `${t.output.slice(0, 1500)}…` : t.output,
-    }));
     const compactingNow = active?.kind === 'compact' && active.chat === c;
     const autoRunningNow = Boolean(c?.autonomous && (c.autonomous.phase === 'running' || c.autonomous.phase === 'planning'));
     const lastOrigMsg = c?.messages[c.messages.length - 1];
@@ -464,7 +458,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       activeChatId: activeChat?.id ?? null,
       chats: visibleChats,
       activeChat,
-      delegateTasks,
     };
   }
 
