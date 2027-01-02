@@ -330,7 +330,7 @@ test('tracks zero-edit and identical-test-failure rollovers and persists Cloud S
   assert.equal(state.lastSupervisorAdvice, undefined);
 });
 
-test('detects oscillating test failure counts (7 -> 6 -> 7) and auto-pauses cleanly after exhausting supervisor calls', async () => {
+test('detects oscillating test failure counts (7 -> 6 -> 7), resets stall timer on improvement, and never auto-pauses overnight after cap', async () => {
   const auto = await loadAutonomous();
   let state = auto.setProjectStages(
     auto.createInitialProjectState('chat_osc', 'Build and verify app'),
@@ -357,8 +357,14 @@ test('detects oscillating test failure counts (7 -> 6 -> 7) and auto-pauses clea
     return { steps, harvest: auto.harvestStepProgress(steps) };
   };
 
-  // Best improves 7 -> 6, then oscillates 7 -> 6 -> 7 without beating 6
-  for (const [p, f] of [[50, 7], [51, 6], [50, 7], [51, 6], [50, 7]]) {
+  // Best improves 7 -> 6 (resets rollover stall timer), then oscillates 7 -> 6 -> 7 without beating 6
+  const t1 = makeTurn(50, 7);
+  state = auto.recordRolloverTelemetry(state, t1.harvest, t1.steps);
+  const t2 = makeTurn(51, 6);
+  state = auto.recordRolloverTelemetry(state, t2.harvest, t2.steps);
+  assert.equal(state.stages[0].rolloversSinceSupervisor, 0);
+
+  for (const [p, f] of [[50, 7], [51, 6], [50, 7]]) {
     const t = makeTurn(p, f);
     state = auto.recordRolloverTelemetry(state, t.harvest, t.steps);
   }
@@ -377,13 +383,12 @@ test('detects oscillating test failure counts (7 -> 6 -> 7) and auto-pauses clea
     at: Date.now(),
   });
 
-  // Still oscillating for 3 more rollovers after exhausting supervisor calls -> auto-pause!
+  // Still oscillating after exhausting supervisor calls -> never auto-pauses overnight; continues locally
   for (const [p, f] of [[50, 7], [51, 6], [50, 7]]) {
     const t = makeTurn(p, f);
     state = auto.recordRolloverTelemetry(state, t.harvest, t.steps);
   }
-  const pauseDecision = auto.shouldEscalateToSupervisor(state, policy);
-  assert.equal(pauseDecision.shouldEscalate, false);
-  assert.equal(pauseDecision.shouldPause, true);
-  assert.match(pauseDecision.reason, /still stalled after 1 Cloud Supervisor intervention/i);
+  const afterCap = auto.shouldEscalateToSupervisor(state, policy);
+  assert.equal(afterCap.shouldEscalate, false);
+  assert.equal(Boolean(afterCap.shouldPause), false);
 });
