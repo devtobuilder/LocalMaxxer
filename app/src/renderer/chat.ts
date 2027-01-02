@@ -323,6 +323,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let remoteStatus: RemoteAccessStatus | null = null;
   let remoteSyncTimer: number | null = null;
   let remoteLastSync = 0;
+  let remoteWait: { text: string; pct: number | null; sweep: boolean } | null = null;
   const browsers = new Map<string, BrowserInfo>();
   let browserFor = '';
   function syncBrowser() {
@@ -440,6 +441,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ctxRoom: room,
       ctxUsed: c?.ctxUsed ?? 0,
       busy: Boolean(active),
+      wait: active ? remoteWait : null,
       supBusy,
       supReady: Boolean(supStatus?.ready),
       autoModeOn: chatAuto(),
@@ -6169,7 +6171,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     pause.since = on ? performance.now() : 0;
     pause.from = pause.read = pause.total = 0;
     pause.again = false;
-    if (!on && !crew.aside()) waitBox.remove();
+    if (!on && !crew.aside()) {
+      waitBox.remove();
+      if (remoteWait) { remoteWait = null; scheduleRemoteSync(false); }
+    }
   }
   function drawWait() {
     if (crew.aside()) return;
@@ -6179,6 +6184,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const fixing = performance.now() < fixUntil;
     if (!a || !host || a.kind !== 'chat' || a.chat !== current || (took < WAIT_MS && !fixing)) {
       waitBox.remove();
+      if (remoteWait) { remoteWait = null; scheduleRemoteSync(false); }
       return;
     }
     if (waitBox.parentElement !== host) a.body.after(waitBox);
@@ -6189,9 +6195,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const n = (x: number) => (x >= 1000 ? `${fmt(x / 1000, 1)}K` : fmt(x));
     const others = a.waits ? work().filter((w) => w.bot).map((w) => jobs.find((b) => b.id === w.bot)?.name).filter(Boolean) : [];
     const what = a.waits ? (others.length ? `Runs when ${others.join(' and ')} ${others.length > 1 ? 'are' : 'is'} done` : 'Runs when the other model is done') : loading ? `Loading ${m ? short(m) : 'the model'}` : fixing || (pause.again && isDeep(m?.id)) ? 'Fixing itself' : pause.again ? 'Rewriting the last part' : reading ? `Reading ${n(done)} of ${n(size)} tokens` : pause.total ? 'Starting the answer' : 'Preparing';
+    const pctVal = reading ? Math.max(2, (100 * done) / size) : null;
+    const waitLabel = took < WAIT_MS ? what : `${what} · ${Math.round(took / 1000)} s`;
     waitBox.classList.toggle('sweep', !reading);
-    waitFill.style.width = reading ? `${Math.max(2, (100 * done) / size).toFixed(1)}%` : '';
-    waitText.textContent = took < WAIT_MS ? what : `${what} · ${Math.round(took / 1000)} s`;
+    waitFill.style.width = pctVal !== null ? `${pctVal.toFixed(1)}%` : '';
+    waitText.textContent = waitLabel;
+    remoteWait = { text: waitLabel, pct: pctVal, sweep: !reading };
+    scheduleRemoteSync(false);
   }
   window.setInterval(drawWait, 250);
   const FRAME_MS = 50;
