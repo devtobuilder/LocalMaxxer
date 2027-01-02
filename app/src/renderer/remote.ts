@@ -681,6 +681,8 @@ async function checkAuthAndBoot() {
     return;
   }
 
+  mountShell();
+  connectEvents();
   try {
     const sRes = await fetch('/api/state', { cache: 'no-store' });
     if (sRes.ok) {
@@ -690,7 +692,6 @@ async function checkAuthAndBoot() {
   } catch {
     // will sync via SSE
   }
-  connectEvents();
 }
 
 void checkAuthAndBoot();

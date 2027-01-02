@@ -10,6 +10,23 @@ html, body.remote-body {
   height: 100dvh;
 }
 
+.remote-boot {
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  color: var(--muted);
+  font-size: 13.5px;
+}
+
+.remote-boot-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+}
+
 .remote-body .app {
   height: 100%;
   grid-template-columns: 272px minmax(0, 1fr);
