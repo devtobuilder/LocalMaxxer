@@ -282,15 +282,17 @@ function renderProjectBarEl(st: ProjectState, chatId: string): HTMLElement {
       h('button', {
         class: 'btn btn-sm btn-ghost',
         type: 'button',
+        title: 'View PROGRESS.md',
         onclick: () => { progressModalOpen = true; renderApp(true); },
-      }, icon('doc', 13), 'PROGRESS.md'),
+      }, icon('doc', 13), 'Progress'),
       st.stages.length && st.phase !== 'done'
         ? h('button', {
             class: 'btn btn-sm btn-ghost',
             type: 'button',
             disabled: busy || supBusy,
+            title: 'Ask Cloud Supervisor',
             onclick: () => void postAction({ type: 'ask_supervisor', chatId }),
-          }, icon('brain', 13), supBusy ? 'Supervising…' : 'Ask Supervisor')
+          }, icon('brain', 13), supBusy ? 'Supervising…' : 'Supervisor')
         : null,
       busy || st.phase === 'running' || st.phase === 'planning'
         ? h('button', {
