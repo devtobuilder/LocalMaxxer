@@ -24,6 +24,7 @@ import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault'
 import { VideoMaker, VideoToolResult } from './video';
 import { readProjectBrief, runVerification } from './verification';
 import { inspectWorkspaceBrief, loadProjectState, saveProjectState } from './projectState';
+import { CloudSupervisor, type SupervisorConfig, type SupervisorProvider, type SupervisorReviewRequest } from './cloudSupervisor';
 
 runPendingWipe();
 
@@ -1497,6 +1498,28 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:devicesStopTask', (e, taskId: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof taskId !== 'string') return null;
       return devices().stopTask(taskId);
+    });
+    const supervisor = new CloudSupervisor({
+      dataFile: path.join(app.getPath('userData'), 'cloud-supervisor.json'),
+    });
+    ipcMain.handle('lmx:supervisorStatus', async (e, refresh?: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      return refresh ? supervisor.refreshAuth(true) : supervisor.refreshAuth(false);
+    });
+    ipcMain.handle('lmx:supervisorConfig', (e, patch?: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      return patch && typeof patch === 'object'
+        ? supervisor.updateConfig(patch as Partial<SupervisorConfig>)
+        : supervisor.getStatusSync();
+    });
+    ipcMain.handle('lmx:supervisorTest', async (e, provider?: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      const p: SupervisorProvider | undefined = provider === 'openai' || provider === 'gemini' ? provider : undefined;
+      return supervisor.testConnection(p);
+    });
+    ipcMain.handle('lmx:supervisorReview', async (e, req: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return null;
+      return supervisor.reviewStall(req as SupervisorReviewRequest);
     });
     ipcMain.handle('lmx:devicesImportDistragent', (e) => (fromOurUI(e.senderFrame?.url) ? devices().importFromDistragent() : null));
 

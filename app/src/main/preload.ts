@@ -100,5 +100,9 @@ contextBridge.exposeInMainWorld('lmx', {
   devicesCancelDownload: (id: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesCancelDownload', id),
   devicesStopTask: (taskId: string): Promise<unknown> => ipcRenderer.invoke('lmx:devicesStopTask', taskId),
   devicesImportDistragent: (): Promise<unknown> => ipcRenderer.invoke('lmx:devicesImportDistragent'),
+  supervisorStatus: (refresh?: boolean): Promise<unknown> => ipcRenderer.invoke('lmx:supervisorStatus', Boolean(refresh)),
+  supervisorConfig: (patch?: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:supervisorConfig', patch ?? null),
+  supervisorTest: (provider?: string): Promise<unknown> => ipcRenderer.invoke('lmx:supervisorTest', provider ?? null),
+  supervisorReview: (req: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:supervisorReview', req),
   filePath: (f: File): string => { try { return webUtils.getPathForFile(f); } catch { return ''; } },
 });

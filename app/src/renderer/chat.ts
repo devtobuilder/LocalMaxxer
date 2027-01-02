@@ -41,14 +41,16 @@ import * as store from './store.js';
 import { SkillUse, createSkills } from './skills.js';
 import { COMPACT_ASK, GO_ON, GO_ON_TOOLS, WRAP_UP, charsOf, lastPart, plainNotes, sound, summaryNote, digest, budget, type Pace } from './compact.js';
 import { createDevicesSection } from './devices.js';
-import type { DelegateTaskView, DevicesSnapshot } from './api.js';
+import type { DelegateTaskView, DevicesSnapshot, SupervisorConfig, SupervisorProvider, SupervisorReviewRequest, SupervisorStatus, SupervisorTurnSnapshot } from './api.js';
 import { type Criterion, type Evidence, explicitPlanCriteria, explicitPlanFile, MAX_RECOVERIES, parseCriteria, reviewCriteria, verificationDecision, verifiedScope } from './verified.js';
 import {
   type ProjectStage,
   type ProjectState,
+  type SupervisorAdvice,
   activeStage,
   applyHandoffToProject,
   applyStepHarvestToProject,
+  applySupervisorAdviceToProject,
   buildPlanningSystemNote,
   buildStageRolloverSummary,
   buildStageStartPrompt,
@@ -58,13 +60,16 @@ import {
   explicitQuestionIn,
   extractExplicitPlanFile,
   extractStagesFromMarkdown,
+  extractTestSignature,
   formatAutonomousDisplayText,
   harvestStepProgress,
   hydrateProjectState,
   parseProjectPlan,
   parseStageHandoff,
+  recordRolloverTelemetry,
   renderProgressMarkdown,
   setProjectStages,
+  shouldEscalateToSupervisor,
   summarizePlanGoal,
   MID_STAGE_COMPACT_CTX_FRAC,
   STAGE_ROLLOVER_CTX_FRAC,
@@ -105,6 +110,7 @@ interface Msg {
   files?: FileRef[];
   skills?: string[];
   auto?: boolean;
+  supervisor?: SupervisorAdvice & { trigger?: string; ms?: number };
 }
 
 const endSteps = (steps: Step[]): Step[] => steps.filter((s) => s.status !== 'prep').map((s) => (s.t === 'tool' && (s.status === 'ask' || s.status === 'question' || s.status === 'running' || s.status === 'pending') ? { ...s, status: 'error', title: s.title ?? `${s.label ?? s.name} was stopped` } : s));
@@ -310,6 +316,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return p;
   }
   let agentCfg: AgentSettings | null = null;
+  let supStatus: SupervisorStatus | null = null;
+  let supBusy = false;
+  let supTesting: SupervisorProvider | null = null;
+  let supRefreshing = false;
   const browsers = new Map<string, BrowserInfo>();
   let browserFor = '';
   function syncBrowser() {
@@ -343,6 +353,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
     renderControls();
+  });
+  void window.lmx.supervisorConfig().then((s) => {
+    if (s) {
+      supStatus = s;
+      renderProjectBar();
+    }
   });
   interface Task { id: string; title: string; kind: 'agent' | 'shell'; started: number; ended?: number; state: string; chatId?: string; actions?: number; files?: number; added?: number; removed?: number; exit?: number }
   const tasks = new Map<string, Task>();
@@ -2306,6 +2322,21 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function messageElInner(m: Msg, index: number): HTMLElement {
     const last = !!current && index === current.messages.length - 1;
+    if (m.supervisor) {
+      const sv = m.supervisor;
+      const rows: HTMLElement[] = [];
+      if (sv.trigger) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Trigger: '), sv.trigger));
+      if (sv.diagnosis) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Diagnosis: '), sv.diagnosis));
+      if (sv.directive) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Directive: '), sv.directive));
+      if (sv.action === 'pause_for_user') rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Action: '), 'Paused for your input'));
+      const title = `Cloud Supervisor · ${sv.providerLabel}${sv.stageId ? ` (${sv.stageId})` : ''}`;
+      return h('div', { class: 'sup-msg-wrap' },
+        h('details', { class: 'handoff-card s-supervisor', open: true },
+          h('summary', null, icon('brain', 13), h('span', { class: 'ho-title' }, title), sv.diagnosis ? h('span', { class: 'ho-preview' }, sv.diagnosis) : null, h('span', { class: 'think-chev' }, icon('chevron', 13))),
+          h('div', { class: 'handoff-body' }, ...rows),
+        ),
+      );
+    }
     if (m.role === 'user') {
       const actions = h('div', { class: 'msg-actions' },
         copyButton(() => m.text),
@@ -2346,6 +2377,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['about', 'info', 'Version & Updates'],
     ['model', 'memory', 'Model & memory'],
     ['devices', 'nodes', 'Devices'],
+    ['supervisor', 'brain', 'Cloud Supervisor'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
     ['privacy', 'lock', 'Privacy & security'],
@@ -2688,6 +2720,108 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         ),
       ),
       sec('devices', 'nodes', 'Devices', (devicesUi?.refresh(), devicesUi?.el ?? null)),
+      sec('supervisor', 'brain', 'Cloud Supervisor', (() => {
+        if (!supStatus && !supRefreshing) {
+          supRefreshing = true;
+          void window.lmx.supervisorStatus(false).then((s) => {
+            supRefreshing = false;
+            if (s) { supStatus = s; renderModels(); }
+          });
+        }
+        const cfg = supStatus?.config;
+        const setSup = async (patch: Partial<SupervisorConfig>) => {
+          const next = await window.lmx.supervisorConfig(patch);
+          if (next) {
+            supStatus = next;
+            renderModels();
+            renderProjectBar();
+          }
+        };
+        const provCard = (p: SupervisorStatus['providers']['gemini'] | undefined, id: SupervisorProvider, fallbackLabel: string) => {
+          const badgeCls = !p ? 'warn' : p.degraded ? 'warn' : (p.installed && p.authenticated !== false) ? 'ok' : 'bad';
+          const badgeText = !p ? 'Checking…'
+            : p.degraded ? 'Quota cooldown'
+            : !p.installed ? 'Not installed'
+            : p.authenticated === true ? 'Signed in'
+            : p.authenticated === false ? 'Sign-in needed'
+            : 'Installed';
+          const sub = !p ? 'Detecting CLI…'
+            : p.error ? p.error
+            : p.usageLines?.length ? p.usageLines.slice(0, 2).join(' · ')
+            : p.statusText ? p.statusText
+            : p.binPath ? `${p.cli} ready (${p.modelId})` : `Install ${id === 'gemini' ? 'agy' : 'codex'} CLI to use your subscription plan.`;
+          return h('div', { class: 'sup-prov-card' },
+            h('div', { class: 'sup-prov-head' },
+              h('span', null, p?.label ?? fallbackLabel),
+              h('span', { class: `sup-badge ${badgeCls}` }, badgeText),
+            ),
+            h('div', { class: 'sup-prov-sub' }, sub),
+            h('div', { class: 'sup-prov-acts' },
+              h('button', {
+                class: 'btn btn-sm btn-ghost',
+                type: 'button',
+                disabled: !p?.installed || supTesting !== null,
+                onclick: async () => {
+                  supTesting = id;
+                  renderModels();
+                  const r = await window.lmx.supervisorTest(id);
+                  supTesting = null;
+                  toast(r?.message || 'Supervisor test failed.');
+                  renderModels();
+                },
+              }, supTesting === id ? 'Testing…' : `Test ${id === 'gemini' ? 'Gemini Plan' : 'ChatGPT Plan'}`),
+            ),
+          );
+        };
+        return h('div', { class: 'card set-card' },
+          setRow('Cloud Supervisor', 'Optional read-only advisor for Autonomous Project mode. Uses your existing Gemini Plan (agy CLI) or ChatGPT Plan (codex CLI) when a local stage stalls — no API keys required.',
+            select([
+              { value: 'off', label: 'Off (100% local)' },
+              { value: 'on_stuck', label: 'On stall (recommended)', sub: 'Intervenes automatically after repeated stalled rollovers' },
+            ], cfg?.mode ?? 'off', (v) => void setSup({ mode: v as SupervisorConfig['mode'] }), { cls: 'sel-plain', width: 280 })),
+          setRow('Primary cloud plan', 'Which subscription CLI LocalMaxxer consults first when a stage stalls.',
+            select([
+              { value: 'gemini', label: 'Gemini Plan (agy CLI)', sub: 'Uses Antigravity / Gemini plan quota' },
+              { value: 'openai', label: 'ChatGPT Plan (codex CLI)', sub: 'Uses ChatGPT Plus / Pro login (no API key billing)' },
+            ], cfg?.provider ?? 'gemini', (v) => void setSup({ provider: v as SupervisorProvider }), { cls: 'sel-plain', width: 280 })),
+          setRow('Supervisor effort', 'Reasoning depth used by the Cloud Supervisor.',
+            select([
+              { value: 'low', label: 'Low · fastest' },
+              { value: 'medium', label: 'Medium · balanced' },
+              { value: 'high', label: 'High · deepest diagnosis' },
+            ], cfg?.effort ?? 'medium', (v) => void setSup({ effort: v as SupervisorConfig['effort'] }), { cls: 'sel-plain', width: 220 })),
+          setRow('Failover to other plan', 'Automatically fall back between Gemini Plan and ChatGPT Plan if the primary plan hits a quota cooldown.',
+            h('button', {
+              class: `switch ${(cfg?.fallback ?? true) ? 'on' : ''}`, role: 'switch', 'aria-checked': String(cfg?.fallback ?? true), type: 'button',
+              onclick: () => void setSup({ fallback: !(cfg?.fallback ?? true) }),
+            }, h('span', { class: 'knob' }))),
+          setRow('Zero-edit stall trigger', 'Escalate after this many consecutive context rollovers with 0 file edits on the same stage.',
+            select(['2', '3', '4', '5'].map((v) => ({ value: v, label: `${v} rollovers` })), String(cfg?.zeroEditThreshold ?? 3), (v) => void setSup({ zeroEditThreshold: Number(v) }), { cls: 'sel-plain', width: 160 })),
+          setRow('Max calls per stage', 'Hard cap on automatic supervisor interventions per stage to protect your plan quota.',
+            select(['1', '2', '3'].map((v) => ({ value: v, label: `${v} per stage` })), String(cfg?.maxCallsPerStage ?? 2), (v) => void setSup({ maxCallsPerStage: Number(v) }), { cls: 'sel-plain', width: 160 })),
+          h('div', { class: 'sup-status-grid' },
+            provCard(supStatus?.providers.gemini, 'gemini', 'Gemini Plan'),
+            provCard(supStatus?.providers.openai, 'openai', 'ChatGPT Plan'),
+          ),
+          h('div', { class: 'set-note' },
+            icon('info', 14),
+            h('span', null, 'Strictly read-only advisory: advice is saved in PROGRESS.md so the local model keeps it across rollovers. '),
+            h('button', {
+              class: 'btn btn-sm btn-ghost',
+              type: 'button',
+              disabled: supRefreshing,
+              onclick: async () => {
+                supRefreshing = true;
+                renderModels();
+                const s = await window.lmx.supervisorStatus(true);
+                supRefreshing = false;
+                if (s) supStatus = s;
+                renderModels();
+              },
+            }, supRefreshing ? 'Checking…' : 'Refresh plan status'),
+          ),
+        );
+      })()),
       sec('voice', 'mic', 'Voice',
         h('div', { class: 'card set-card' },
           setRow('Voice typing', `Talk instead of typing: the mic button in the chat box turns your speech into text, fully on this ${PC}.`, select([
@@ -3565,6 +3699,98 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }), id);
   }
 
+  function buildSupervisorRequest(chat: Chat, state: ProjectState, triggerReason: string, manual: boolean): SupervisorReviewRequest | null {
+    const cur = activeStage(state);
+    if (!cur) return null;
+    const recentTurns: SupervisorTurnSnapshot[] = [];
+    for (let i = Math.max(0, chat.messages.length - 16); i < chat.messages.length; i++) {
+      const m = chat.messages[i];
+      if (m.role !== 'assistant') continue;
+      const harvest = harvestStepProgress(m.steps);
+      const reads = (m.steps ?? []).filter((s) => s.t === 'tool' && s.kind === 'read').length;
+      const cmds = (m.steps ?? []).filter((s) => s.t === 'tool' && s.kind === 'exec').length;
+      const sig = extractTestSignature(m.steps, m.text);
+      recentTurns.push({
+        index: i,
+        text: m.text.slice(0, 260),
+        edits: harvest.editedFiles.length,
+        reads,
+        cmds,
+        editedFiles: harvest.editedFiles.slice(0, 5),
+        testLines: sig ? [sig] : [],
+      });
+    }
+    return {
+      goal: state.goal,
+      stageId: cur.id,
+      stageTitle: cur.title,
+      stageObjective: cur.objective,
+      stageVerification: cur.verification,
+      triggerReason,
+      cwd: chat.folder,
+      rollovers: cur.rollovers,
+      zeroEditRollovers: cur.zeroEditRollovers ?? 0,
+      sameTestFailRollovers: cur.sameTestFailRollovers ?? 0,
+      recentTurns: recentTurns.slice(-6),
+      deadEnds: state.deadEnds,
+      decisions: state.decisions,
+      priorAdvice: state.lastSupervisorAdvice?.stageId === cur.id ? state.lastSupervisorAdvice.directive : undefined,
+      manual,
+    };
+  }
+
+  async function consultCloudSupervisor(chat: Chat, triggerReason: string, manual: boolean): Promise<'steered' | 'paused' | 'failed'> {
+    if (!chat.autonomous || supBusy) return 'failed';
+    const cur = activeStage(chat.autonomous);
+    const req = buildSupervisorRequest(chat, chat.autonomous, triggerReason, manual);
+    if (!cur || !req) return 'failed';
+
+    supBusy = true;
+    renderProjectBar();
+    toast('Consulting Cloud Supervisor…');
+    try {
+      const res = await window.lmx.supervisorReview(req);
+      void window.lmx.supervisorConfig().then((s) => { if (s) supStatus = s; });
+      if (!res?.ok || !res.directive) {
+        toast(`Cloud Supervisor unavailable (${res?.error || 'no response'}) — continuing locally.`);
+        return 'failed';
+      }
+      if (!chat.autonomous) return 'failed';
+      const advice: SupervisorAdvice = {
+        stageId: cur.id,
+        provider: res.provider,
+        providerLabel: res.providerLabel,
+        diagnosis: res.diagnosis,
+        directive: res.directive,
+        action: res.action,
+        at: Date.now(),
+      };
+      chat.autonomous = applySupervisorAdviceToProject(chat.autonomous, advice, res.addDeadEnds);
+      chat.messages.push({
+        role: 'user',
+        text: `[Cloud Supervisor (${res.providerLabel}) directive for ${cur.id}]\nDiagnosis: ${res.diagnosis}\nDirective: ${res.directive}\n\nFollow this directive immediately on this turn. Do not re-read the whole codebase.`,
+        supervisor: { ...advice, trigger: triggerReason, ms: res.ms },
+      });
+      persist();
+      await saveAutonomousToDisk(chat);
+      if (res.action === 'pause_for_user') {
+        void window.lmx.keepAwake(false);
+        toast(`Cloud Supervisor (${res.providerLabel}) paused for your input.`);
+        renderAll();
+        return 'paused';
+      }
+      toast(`Cloud Supervisor (${res.providerLabel}) sent steering guidance.`);
+      renderAll();
+      return 'steered';
+    } catch (err) {
+      toast(`Cloud Supervisor error (${err instanceof Error ? err.message : String(err)}) — continuing locally.`);
+      return 'failed';
+    } finally {
+      supBusy = false;
+      renderProjectBar();
+    }
+  }
+
   function saveAutonomousToDisk(chat: Chat): Promise<void> {
     if (!chat.autonomous || !chat.folder) return Promise.resolve();
     const md = renderProgressMarkdown(chat.autonomous);
@@ -3822,7 +4048,31 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
 
     if (decision.action === 'pause_stagnated') {
-      chat.autonomous = { ...applyStepHarvestToProject(bumpAttempts(state), harvest), phase: 'paused', lastNote: decision.reason, updatedAt: Date.now() };
+      const curStag = activeStage(state);
+      const stagState = applyStepHarvestToProject(bumpAttempts(state), harvest);
+      const canRescue = supStatus?.config.mode === 'on_stuck'
+        && !supBusy
+        && !!curStag
+        && (curStag.supervisorCalls ?? 0) < (supStatus.config.maxCallsPerStage ?? 2);
+      if (canRescue) {
+        chat.autonomous = stagState;
+        persist();
+        void saveAutonomousToDisk(chat);
+        void consultCloudSupervisor(chat, decision.reason || `Stagnated on ${curStag.id}`, false).then((outcome) => {
+          if (!chat.autonomous) return;
+          if (outcome === 'steered' && chat.autonomous.phase === 'running' && !active) {
+            run(chat, { ...ran, tools: true, note: undefined });
+          } else if (outcome === 'failed') {
+            chat.autonomous = { ...chat.autonomous, phase: 'paused', lastNote: decision.reason, updatedAt: Date.now() };
+            void saveAutonomousToDisk(chat);
+            void window.lmx.keepAwake(false);
+            persist();
+            renderAll();
+          }
+        });
+        return true;
+      }
+      chat.autonomous = { ...stagState, phase: 'paused', lastNote: decision.reason, updatedAt: Date.now() };
       void saveAutonomousToDisk(chat);
       void window.lmx.keepAwake(false);
       persist();
@@ -3875,10 +4125,23 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     void saveAutonomousToDisk(chat);
 
     if (decision.action === 'compact_and_continue') {
-      updated.totalRollovers += 1;
-      const cur = activeStage(updated);
+      const tracked = recordRolloverTelemetry(updated, harvest, msg.steps, said);
+      tracked.totalRollovers += 1;
+      const cur = activeStage(tracked);
       if (cur) cur.rollovers += 1;
+      chat.autonomous = tracked;
+      persist();
       void saveAutonomousToDisk(chat);
+      const esc = shouldEscalateToSupervisor(tracked, supStatus?.config);
+      if (esc.shouldEscalate && !supBusy) {
+        void consultCloudSupervisor(chat, esc.reason || 'stage stalled', false).then((outcome) => {
+          if (outcome === 'paused') return;
+          if (!chat.autonomous || (chat.autonomous.phase !== 'running' && chat.autonomous.phase !== 'planning')) return;
+          if (active) return;
+          compact(chat, 'go on', { ...ran, tools: true, hops: (ran.hops ?? 0) + 1, noProgressHops: 0, note: undefined });
+        });
+        return true;
+      }
       if (compact(chat, 'go on', { ...ran, tools: true, hops: (ran.hops ?? 0) + 1, noProgressHops: 0, note: undefined })) {
         return true;
       }
@@ -3962,6 +4225,20 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
               onclick: () => void window.lmx.showItem(st.progressPath!),
             }, icon('doc', 13), 'PROGRESS.md')
           : null,
+        st.stages.length && st.phase !== 'done'
+          ? h('button', {
+              class: 'btn btn-sm btn-ghost',
+              type: 'button',
+              disabled: busy || supBusy,
+              title: supStatus?.ready
+                ? `Consult Cloud Supervisor (${supStatus.config.provider === 'openai' ? 'ChatGPT Plan' : 'Gemini Plan'}) for steering advice on ${cur?.id ?? 'active stage'}`
+                : 'Consult Cloud Supervisor (configure Gemini Plan or ChatGPT Plan in Settings → Cloud Supervisor)',
+              onclick: () => {
+                if (!c) return;
+                void consultCloudSupervisor(c, `Manual supervisor review requested on ${cur?.id ?? 'active stage'}`, true);
+              },
+            }, icon('brain', 13), supBusy ? 'Supervising…' : 'Ask Supervisor')
+          : null,
         busy || st.phase === 'running' || st.phase === 'planning'
           ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => c && pauseAutonomousProject(c) }, icon('pause', 13), 'Pause')
           : st.phase !== 'done'
@@ -3998,12 +4275,22 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const maxHops = isAuto ? 24 : chat.verified ? 24 : 40;
     if (isAuto && chat.autonomous) {
       const harvest = harvestStepProgress(steps);
-      chat.autonomous = applyStepHarvestToProject(chat.autonomous, harvest);
+      chat.autonomous = recordRolloverTelemetry(applyStepHarvestToProject(chat.autonomous, harvest), harvest, steps, msg.text);
       chat.autonomous.totalRollovers += 1;
       const cur = activeStage(chat.autonomous);
       if (cur) cur.rollovers += 1;
       void saveAutonomousToDisk(chat);
       renderProjectBar();
+      const esc = shouldEscalateToSupervisor(chat.autonomous, supStatus?.config);
+      if (esc.shouldEscalate && !supBusy && did && hops < maxHops) {
+        void consultCloudSupervisor(chat, esc.reason || 'stage stalled', false).then((outcome) => {
+          if (outcome === 'paused') return;
+          if (!chat.autonomous || (chat.autonomous.phase !== 'running' && chat.autonomous.phase !== 'planning')) return;
+          if (active) return;
+          compact(chat, 'go on', { ...opts, hops, noProgressHops: 0 });
+        });
+        return true;
+      }
     }
     if (did && hops < maxHops) {
       const shouldWrap = !isAuto && !chat.verified && noProgressHops >= 3;

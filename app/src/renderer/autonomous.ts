@@ -3,6 +3,30 @@ import type { Step } from './agent.js';
 export type StageStatus = 'pending' | 'active' | 'done' | 'blocked';
 export type ProjectPhase = 'planning' | 'running' | 'paused' | 'waiting_user' | 'done' | 'blocked';
 
+export interface SupervisorAdvice {
+  stageId: string;
+  provider: 'gemini' | 'openai';
+  providerLabel: string;
+  diagnosis: string;
+  directive: string;
+  action: 'steer' | 'pause_for_user';
+  at: number;
+}
+
+export interface SupervisorTriggerPolicy {
+  mode: 'off' | 'on_stuck';
+  zeroEditThreshold: number;
+  sameTestThreshold: number;
+  rolloverThreshold: number;
+  maxCallsPerStage: number;
+  cooldownRollovers: number;
+}
+
+export interface SupervisorTriggerDecision {
+  shouldEscalate: boolean;
+  reason?: string;
+}
+
 export interface ProjectStage {
   id: string;
   title: string;
@@ -14,6 +38,11 @@ export interface ProjectStage {
   verifiedBy?: string;
   attempts: number;
   rollovers: number;
+  zeroEditRollovers?: number;
+  sameTestFailRollovers?: number;
+  lastTestSignature?: string;
+  supervisorCalls?: number;
+  rolloversSinceSupervisor?: number;
 }
 
 export interface ProjectState {
@@ -32,6 +61,7 @@ export interface ProjectState {
   stageNoProgressTurns: number;
   progressPath?: string;
   lastNote?: string;
+  lastSupervisorAdvice?: SupervisorAdvice;
   updatedAt: number;
 }
 
@@ -146,12 +176,29 @@ export function hydrateProjectState(raw: unknown): ProjectState | null {
       verifiedBy: typeof s.verifiedBy === 'string' ? s.verifiedBy : undefined,
       attempts: Number(s.attempts) || 0,
       rollovers: Number(s.rollovers) || 0,
+      zeroEditRollovers: Number(s.zeroEditRollovers) || 0,
+      sameTestFailRollovers: Number(s.sameTestFailRollovers) || 0,
+      lastTestSignature: typeof s.lastTestSignature === 'string' && s.lastTestSignature ? s.lastTestSignature : undefined,
+      supervisorCalls: Number(s.supervisorCalls) || 0,
+      rolloversSinceSupervisor: Number(s.rolloversSinceSupervisor) || 0,
     }));
   const nextActive = stages.findIndex((s) => s.status === 'active');
   const firstPending = stages.findIndex((s) => s.status === 'pending');
   const activeIndex = typeof obj.activeIndex === 'number' && obj.activeIndex >= 0 && obj.activeIndex < stages.length
     ? obj.activeIndex
     : nextActive >= 0 ? nextActive : firstPending >= 0 ? firstPending : Math.max(0, stages.length - 1);
+  const rawAdv = obj.lastSupervisorAdvice as Partial<SupervisorAdvice> | undefined;
+  const lastSupervisorAdvice: SupervisorAdvice | undefined = rawAdv && typeof rawAdv === 'object' && typeof rawAdv.directive === 'string' && rawAdv.directive.trim()
+    ? {
+      stageId: typeof rawAdv.stageId === 'string' ? rawAdv.stageId : '',
+      provider: rawAdv.provider === 'openai' ? 'openai' : 'gemini',
+      providerLabel: typeof rawAdv.providerLabel === 'string' && rawAdv.providerLabel ? rawAdv.providerLabel : (rawAdv.provider === 'openai' ? 'ChatGPT Plan' : 'Gemini Plan'),
+      diagnosis: typeof rawAdv.diagnosis === 'string' ? rawAdv.diagnosis : '',
+      directive: rawAdv.directive.trim(),
+      action: rawAdv.action === 'pause_for_user' ? 'pause_for_user' : 'steer',
+      at: Number(rawAdv.at) || Date.now(),
+    }
+    : undefined;
   return {
     version: 1,
     chatId: typeof obj.chatId === 'string' ? obj.chatId : '',
@@ -168,6 +215,7 @@ export function hydrateProjectState(raw: unknown): ProjectState | null {
     stageNoProgressTurns: Number(obj.stageNoProgressTurns) || 0,
     progressPath: typeof obj.progressPath === 'string' ? obj.progressPath : undefined,
     lastNote: typeof obj.lastNote === 'string' ? obj.lastNote : undefined,
+    lastSupervisorAdvice,
     updatedAt: Number(obj.updatedAt) || Date.now(),
   };
 }
@@ -545,6 +593,132 @@ export function applyStepHarvestToProject(state: ProjectState, harvest: StepHarv
   };
 }
 
+export function extractTestSignature(steps: Step[] | undefined, fallbackText = ''): string | null {
+  const blobs: string[] = [];
+  for (const s of steps ?? []) {
+    if (s.t !== 'tool' || s.kind !== 'exec') continue;
+    const text = [s.detail, s.model, s.title].filter(Boolean).join('\n');
+    if (text) blobs.push(text);
+  }
+  if (fallbackText) blobs.push(fallbackText);
+
+  for (let i = blobs.length - 1; i >= 0; i--) {
+    const chunk = blobs[i];
+    // Cargo / Rust test format: "test result: FAILED. 40 passed; 21 failed"
+    const cargo = /test result:\s*FAILED\.\s*(\d+\s+passed;\s*\d+\s+failed)/i.exec(chunk);
+    if (cargo) return cargo[1].replace(/\s+/g, ' ').trim();
+    // Generic pytest / vitest / jest / node:test failing summary
+    const generic = /(\d+\s+failed(?:,\s*\d+\s+passed)?|\d+\s+passed[;,]\s*\d+\s+failed)/i.exec(chunk);
+    if (generic) {
+      const m = generic[1].replace(/\s+/g, ' ').trim();
+      if (!/\b0\s+failed\b/i.test(m)) return m;
+    }
+  }
+  return null;
+}
+
+export function recordRolloverTelemetry(state: ProjectState, harvest: StepHarvest, steps?: Step[], turnText = ''): ProjectState {
+  const cur = activeStage(state);
+  if (!cur) return state;
+  const madeEdit = harvest.editedFiles.length > 0;
+  const testSig = extractTestSignature(steps, turnText);
+  const stages = state.stages.map((s, idx) => {
+    if (idx !== state.activeIndex) return s;
+    const zeroEditRollovers = madeEdit ? 0 : (s.zeroEditRollovers ?? 0) + 1;
+    let sameTestFailRollovers = s.sameTestFailRollovers ?? 0;
+    let lastTestSignature = s.lastTestSignature;
+    if (testSig) {
+      if (lastTestSignature && lastTestSignature === testSig) sameTestFailRollovers += 1;
+      else {
+        lastTestSignature = testSig;
+        sameTestFailRollovers = 1;
+      }
+    } else if (madeEdit) {
+      sameTestFailRollovers = 0;
+    }
+    return {
+      ...s,
+      zeroEditRollovers,
+      sameTestFailRollovers,
+      lastTestSignature,
+      rolloversSinceSupervisor: (s.rolloversSinceSupervisor ?? 0) + 1,
+    };
+  });
+  return { ...state, stages, updatedAt: Date.now() };
+}
+
+export function shouldEscalateToSupervisor(
+  state: ProjectState,
+  policy: SupervisorTriggerPolicy | null | undefined,
+): SupervisorTriggerDecision {
+  if (!policy || policy.mode !== 'on_stuck') return { shouldEscalate: false };
+  if (state.phase !== 'running') return { shouldEscalate: false };
+  const cur = activeStage(state);
+  if (!cur) return { shouldEscalate: false };
+
+  const calls = cur.supervisorCalls ?? 0;
+  if (calls >= Math.max(1, policy.maxCallsPerStage)) return { shouldEscalate: false };
+
+  const since = cur.rolloversSinceSupervisor ?? cur.rollovers ?? 0;
+  if (calls > 0 && since < Math.max(1, policy.cooldownRollovers)) {
+    return { shouldEscalate: false };
+  }
+
+  const zeroEdits = cur.zeroEditRollovers ?? 0;
+  if (zeroEdits >= Math.max(1, policy.zeroEditThreshold)) {
+    return {
+      shouldEscalate: true,
+      reason: `${zeroEdits} consecutive rollovers with 0 file edits on ${cur.id}`,
+    };
+  }
+
+  const sameFails = cur.sameTestFailRollovers ?? 0;
+  if (cur.lastTestSignature && sameFails >= Math.max(1, policy.sameTestThreshold)) {
+    return {
+      shouldEscalate: true,
+      reason: `test failures unchanged (${cur.lastTestSignature}) across ${sameFails} rollovers on ${cur.id}`,
+    };
+  }
+
+  if (since >= Math.max(2, policy.rolloverThreshold)) {
+    return {
+      shouldEscalate: true,
+      reason: `${since} rollovers on ${cur.id} without completing the stage`,
+    };
+  }
+
+  return { shouldEscalate: false };
+}
+
+export function applySupervisorAdviceToProject(
+  state: ProjectState,
+  advice: SupervisorAdvice,
+  addDeadEnds: string[] = [],
+): ProjectState {
+  const stages = state.stages.map((s, idx) => {
+    if (idx !== state.activeIndex) return s;
+    return {
+      ...s,
+      supervisorCalls: (s.supervisorCalls ?? 0) + 1,
+      rolloversSinceSupervisor: 0,
+      zeroEditRollovers: 0,
+      sameTestFailRollovers: 0,
+    };
+  });
+  return {
+    ...state,
+    phase: advice.action === 'pause_for_user' ? 'waiting_user' : state.phase,
+    stages,
+    deadEnds: dedupeAppend(state.deadEnds, addDeadEnds, MAX_DEAD_ENDS),
+    stageNoProgressTurns: 0,
+    lastSupervisorAdvice: advice,
+    lastNote: advice.action === 'pause_for_user'
+      ? `Cloud Supervisor paused for input: ${advice.diagnosis || advice.directive}`
+      : `Cloud Supervisor (${advice.providerLabel}): ${advice.diagnosis || advice.directive.slice(0, 140)}`,
+    updatedAt: Date.now(),
+  };
+}
+
 export function applyHandoffToProject(state: ProjectState, handoff: StageHandoff, harvest: StepHarvest): ProjectState {
   const cur = activeStage(state);
   let stages = state.stages.map((s, idx) => {
@@ -607,6 +781,9 @@ export function applyHandoffToProject(state: ProjectState, handoff: StageHandoff
     deadEnds: dedupeAppend(state.deadEnds, handoff.deadEnds, MAX_DEAD_ENDS),
     artifacts: dedupeAppend(state.artifacts, [...harvest.editedFiles, ...handoff.artifacts], MAX_ARTIFACTS),
     stageNoProgressTurns: handoff.status === 'done' ? 0 : state.stageNoProgressTurns,
+    lastSupervisorAdvice: handoff.status === 'done' && cur && state.lastSupervisorAdvice?.stageId === cur.id
+      ? undefined
+      : state.lastSupervisorAdvice,
     lastNote: handoff.summary || state.lastNote,
     updatedAt: Date.now(),
   };
@@ -748,6 +925,12 @@ export function renderProgressMarkdown(state: ProjectState): string {
     lines.push('', '## Ruled-Out Approaches / Dead Ends');
     for (const d of state.deadEnds) lines.push(`- ${d}`);
   }
+  const curStage = activeStage(state);
+  if (state.lastSupervisorAdvice && (!curStage || !state.lastSupervisorAdvice.stageId || state.lastSupervisorAdvice.stageId === curStage.id)) {
+    lines.push('', `## Active Cloud Supervisor Guidance (${state.lastSupervisorAdvice.providerLabel})`);
+    if (state.lastSupervisorAdvice.diagnosis) lines.push(`- **Diagnosis:** ${state.lastSupervisorAdvice.diagnosis}`);
+    lines.push(`- **Directive:** ${state.lastSupervisorAdvice.directive}`);
+  }
 
   lines.push('');
   return lines.join('\n');
@@ -805,6 +988,9 @@ export function buildStageSystemNote(state: ProjectState): string {
     state.artifacts.length ? `Key Workspace Files:\n${state.artifacts.slice(-24).map((a) => `- ${a}`).join('\n')}` : '',
     state.decisions.length ? `Locked Decisions:\n${state.decisions.slice(-12).map((d) => `- ${d}`).join('\n')}` : '',
     state.deadEnds.length ? `Already Ruled Out (do NOT repeat):\n${state.deadEnds.slice(-12).map((d) => `- ${d}`).join('\n')}` : '',
+    state.lastSupervisorAdvice && (!cur || !state.lastSupervisorAdvice.stageId || state.lastSupervisorAdvice.stageId === cur.id)
+      ? `ACTIVE CLOUD SUPERVISOR DIRECTIVE (${state.lastSupervisorAdvice.providerLabel} — FOLLOW IMMEDIATELY, DO NOT RE-READ THE WHOLE CODEBASE):\nDiagnosis: ${state.lastSupervisorAdvice.diagnosis}\nDirective: ${state.lastSupervisorAdvice.directive}`
+      : '',
     [
       'Execution Rules:',
       '- Focus on completing and verifying the ACTIVE STAGE right now using your tools. Never stop to ask permission to proceed or output a "Next Steps" list and stop.',
@@ -850,6 +1036,9 @@ export function buildStageRolloverSummary(state: ProjectState, justFinished?: Pr
   }
   if (state.deadEnds.length) {
     parts.push(`Ruled out (do not retry):\n${state.deadEnds.slice(-8).map((d) => `- ${d}`).join('\n')}`);
+  }
+  if (state.lastSupervisorAdvice && (!cur || !state.lastSupervisorAdvice.stageId || state.lastSupervisorAdvice.stageId === cur.id)) {
+    parts.push(`Active Cloud Supervisor directive (${state.lastSupervisorAdvice.providerLabel}):\nDiagnosis: ${state.lastSupervisorAdvice.diagnosis}\nDirective: ${state.lastSupervisorAdvice.directive}`);
   }
   return parts.join('\n\n');
 }
