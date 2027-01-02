@@ -130,9 +130,8 @@ html, body.remote-body {
   color: var(--text-2);
   padding: 8px 10px;
   border-radius: 9px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  display: block;
+  box-sizing: border-box;
 }
 
 .remote-chat-item:hover {
@@ -150,12 +149,14 @@ html, body.remote-body {
   align-items: center;
   gap: 6px;
   width: 100%;
+  max-width: 100%;
   min-width: 0;
   overflow: hidden;
 }
 
 .remote-chat-item-title {
-  flex: 1;
+  flex: 1 1 0;
+  width: 0;
   min-width: 0;
   display: block;
   font-size: 13px;
@@ -167,8 +168,10 @@ html, body.remote-body {
 
 .remote-chat-item-sub {
   width: 100%;
+  max-width: 100%;
   min-width: 0;
   display: block;
+  margin-top: 2px;
   font-size: 11.5px;
   color: var(--muted);
   white-space: nowrap;
@@ -317,34 +320,54 @@ html, body.remote-body {
 .remote-body .msgs,
 .remote-body .msg,
 .remote-body .msg-body,
-.remote-body .agent-steps {
+.remote-body .agent-steps,
+.remote-body .md {
+  width: 100%;
   min-width: 0;
   max-width: 100%;
+  box-sizing: border-box;
+}
+
+.remote-body .md pre,
+.remote-body .tool {
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .remote-body .sup-msg-wrap {
   width: 100%;
-  max-width: 780px;
+  max-width: 100%;
   min-width: 0;
   margin: 0 auto;
   padding: 0;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .remote-body .handoff-card {
+  display: block;
   width: 100%;
   max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
   overflow: hidden;
 }
 
 .remote-body .handoff-card summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
+  box-sizing: border-box;
   overflow: hidden;
 }
 
 .remote-body .handoff-card .ho-title {
+  flex: 1 1 0;
+  width: 0;
   min-width: 0;
-  flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -405,6 +428,7 @@ html, body.remote-body {
   }
   .remote-body .project-bar {
     margin: 0 0 8px;
+    max-width: 100%;
   }
   .remote-body .project-bar-head {
     flex-wrap: wrap;
@@ -413,21 +437,27 @@ html, body.remote-body {
   }
   .remote-body .project-bar-acts {
     width: 100%;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    justify-content: space-between;
-    gap: 5px;
-    scrollbar-width: none;
-  }
-  .remote-body .project-bar-acts::-webkit-scrollbar {
-    display: none;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    overflow: hidden;
   }
   .remote-body .project-bar-acts .btn-sm {
-    padding: 4px 8px;
-    font-size: 11.5px;
-    gap: 4px;
+    padding: 5px 4px;
+    font-size: 11px;
+    gap: 3px;
     white-space: nowrap;
-    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .remote-body .project-bar-acts .btn-sm .icon {
+    width: 12px;
+    height: 12px;
+  }
+  .remote-body .sup-msg-wrap,
+  .remote-body .handoff-card {
+    max-width: calc(100vw - 24px);
   }
   .remote-body .handoff-card .ho-preview {
     display: none;
