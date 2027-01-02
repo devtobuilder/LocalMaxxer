@@ -238,6 +238,11 @@ function findDelegateTask(step: Step): DelegateTaskView | null {
   return (snap?.delegateTasks ?? []).find((t) => t.id === tid) ?? null;
 }
 
+function delegateTaskSig(t: DelegateTaskView | null): string {
+  if (!t) return '';
+  return `${t.id}:${t.status}:${t.prefillRead ?? 0}/${t.prefillTotal ?? 0}:${t.tokS ?? 0}:${t.thinking.length}:${t.thinking.slice(-80)}:${t.output.length}:${t.output.slice(-80)}:${t.error ?? ''}:${t.finishedAt ?? 0}`;
+}
+
 function buildStepsParts(m: RemoteMsg): Part[] {
   const want: Part[] = [];
   const steps = m.steps ?? [];
@@ -264,7 +269,7 @@ function buildStepsParts(m: RemoteMsg): Part[] {
       const task = findDelegateTask(s);
       want.push({
         key: `sa${runAt}`,
-        sig: `${stepSig(s)}:${task?.status ?? ''}:${task?.output?.length ?? 0}:${task?.thinking?.length ?? 0}`,
+        sig: `${stepSig(s)}:${delegateTaskSig(task)}`,
         make: () => subAgentCard(s, task),
         patch: (el) => patchSubAgentCard(el, s, task),
       });
@@ -453,10 +458,7 @@ function buildMessagePart(m: RemoteMsg, idx: number, chatId: string): Part {
 
     const delegateSig = (m.steps ?? [])
       .filter(isSubAgentStep)
-      .map((s) => {
-        const t = findDelegateTask(s);
-        return t ? `${t.id}:${t.status}:${t.thinking.length}:${t.output.length}:${t.prefillRead ?? 0}` : (delegateTaskId(s) ?? '');
-      })
+      .map((s) => delegateTaskSig(findDelegateTask(s)) || (delegateTaskId(s) ?? ''))
       .join('|');
     const sig = JSON.stringify({
       live: m.live,
@@ -1059,5 +1061,10 @@ async function checkAuthAndBoot() {
     // will sync via SSE
   }
 }
+
+window.setInterval(() => {
+  if (!msgsEl || !snap?.delegateTasks?.some((t) => t.status === 'running')) return;
+  patchSubAgentCards(msgsEl, snap.delegateTasks);
+}, 1000);
 
 void checkAuthAndBoot();

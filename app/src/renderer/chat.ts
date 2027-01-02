@@ -438,11 +438,20 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         };
       }),
     } : null;
-    const delegateTasks = (devicesUi?.snapshot().tasks ?? []).slice(-12).map((t) => ({
+    const allDelegateTasks = devicesUi?.snapshot().tasks ?? [];
+    const recentTasks = allDelegateTasks.slice(-24);
+    const seenTaskIds = new Set(recentTasks.map((t) => t.id));
+    for (const t of allDelegateTasks) {
+      if (t.status === 'running' && !seenTaskIds.has(t.id)) {
+        recentTasks.push(t);
+        seenTaskIds.add(t.id);
+      }
+    }
+    const delegateTasks = recentTasks.map((t) => ({
       ...t,
       prompt: t.prompt.length > 300 ? `${t.prompt.slice(0, 300)}…` : t.prompt,
-      thinking: t.thinking.length > 600 ? `${t.thinking.slice(0, 600)}…` : t.thinking,
-      output: t.output.length > 1500 ? `${t.output.slice(0, 1500)}…` : t.output,
+      thinking: t.thinking.length > 1600 ? `…${t.thinking.slice(-1600)}` : t.thinking,
+      output: t.output.length > 2400 ? `…${t.output.slice(-2400)}` : t.output,
     }));
     const compactingNow = active?.kind === 'compact' && active.chat === c;
     const autoRunningNow = Boolean(c?.autonomous && (c.autonomous.phase === 'running' || c.autonomous.phase === 'planning'));
@@ -2606,13 +2615,17 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   });
   const stopRemoteTask = (id: string) => { void window.lmx.devicesStopTask(id); };
   on((m) => {
-    if (m.type === 'delegate_checkpoint' && rememberDelegateTasks([m.task])) void store.flushNow().catch(() => false);
+    if (m.type === 'delegate_checkpoint') {
+      if (rememberDelegateTasks([m.task])) void store.flushNow().catch(() => false);
+      scheduleRemoteSync(false);
+    }
     if (m.type === 'devices_state') {
       const snap = m as unknown as DevicesSnapshot;
       rememberDelegateTasks(snap.tasks ?? []);
       devicesUi?.update(snap);
       patchSubAgentCards(chatView, snap.tasks ?? [], stopRemoteTask);
       renderControls();
+      scheduleRemoteSync(false);
     }
   });
   window.setInterval(() => {
