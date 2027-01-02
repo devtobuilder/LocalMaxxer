@@ -126,6 +126,7 @@ export interface DelegateTaskView {
   output: string;
   prefillRead?: number;
   prefillTotal?: number;
+  queued?: boolean;
   status: 'running' | 'done' | 'error';
   startedAt: number;
   finishedAt?: number;
@@ -179,6 +180,7 @@ interface RuntimeEntry {
   lmxVariant: string | null;
   download: DeviceDownloadState | null;
   dlCtrl: DownloadController | null;
+  queueTail: Promise<void>;
   lastTokS?: number;
 }
 
@@ -449,6 +451,7 @@ class LmxRemoteClient extends EventEmitter {
 
 interface DelegateTaskInternal extends DelegateTaskView {
   turnId: string;
+  fullPrompt?: string;
   promise: Promise<void>;
   abort: AbortController;
 }
@@ -708,7 +711,7 @@ function httpStreamChat(
     body: string;
     timeoutMs?: number;
     signal?: AbortSignal;
-    onDelta: (d: { think: boolean; text: string }) => void;
+    onDelta: (d: { think: boolean; text: string; count?: number }) => void;
   },
 ): Promise<{ text: string; thinking: string; tokS?: number }> {
   return new Promise((resolve, reject) => {
@@ -760,11 +763,11 @@ function httpStreamChat(
             const msg = j?.choices?.[0]?.message;
             if (msg?.reasoning_content) {
               thinking = msg.reasoning_content;
-              opts.onDelta({ think: true, text: thinking });
+              opts.onDelta({ think: true, text: thinking, count: Math.max(1, Math.round(thinking.length / 4)) });
             }
             if (msg?.content) {
               text = msg.content;
-              opts.onDelta({ think: false, text });
+              opts.onDelta({ think: false, text, count: Math.max(1, Math.round(text.length / 4)) });
             }
             if (typeof j?.timings?.predicted_per_second === 'number') tokS = j.timings.predicted_per_second;
           } catch {}
@@ -783,13 +786,13 @@ function httpStreamChat(
             const open = rest.indexOf('<think>');
             if (open < 0) {
               text += rest;
-              opts.onDelta({ think: false, text: rest });
+              opts.onDelta({ think: false, text: rest, count: 1 });
               break;
             }
             if (open > 0) {
               const before = rest.slice(0, open);
               text += before;
-              opts.onDelta({ think: false, text: before });
+              opts.onDelta({ think: false, text: before, count: 1 });
             }
             inThinkTag = true;
             rest = rest.slice(open + 7);
@@ -797,13 +800,13 @@ function httpStreamChat(
             const close = rest.indexOf('</think>');
             if (close < 0) {
               thinking += rest;
-              opts.onDelta({ think: true, text: rest });
+              opts.onDelta({ think: true, text: rest, count: 1 });
               break;
             }
             if (close > 0) {
               const chunk = rest.slice(0, close);
               thinking += chunk;
-              opts.onDelta({ think: true, text: chunk });
+              opts.onDelta({ think: true, text: chunk, count: 1 });
             }
             inThinkTag = false;
             rest = rest.slice(close + 8);
@@ -829,7 +832,7 @@ function httpStreamChat(
             const rChunk = delta?.reasoning_content ?? delta?.reasoning;
             if (typeof rChunk === 'string' && rChunk) {
               thinking += rChunk;
-              opts.onDelta({ think: true, text: rChunk });
+              opts.onDelta({ think: true, text: rChunk, count: 1 });
             }
             if (typeof delta?.content === 'string' && delta.content) {
               pushContent(delta.content);
@@ -896,6 +899,7 @@ export class DeviceManager extends EventEmitter {
         lmxVariant: null,
         download: null,
         dlCtrl: null,
+        queueTail: Promise.resolve(),
       };
       this.rt.set(id, e);
     }
@@ -981,6 +985,7 @@ export class DeviceManager extends EventEmitter {
       output: t.output,
       prefillRead: t.prefillRead,
       prefillTotal: t.prefillTotal,
+      queued: t.queued,
       status: t.status,
       startedAt: t.startedAt,
       finishedAt: t.finishedAt,
@@ -2715,14 +2720,18 @@ export class DeviceManager extends EventEmitter {
       : 8192;
     const useLmx = d.type === 'ssh' && d.ssh?.backend === 'lmx' && r.lmx?.alive && r.lmxModel;
 
-    const body = JSON.stringify({
+    const bodyObj: Record<string, unknown> = {
       model,
       messages,
       temperature: 0.4,
       max_tokens: maxTok,
       stream: true,
-    });
+      stream_options: { include_usage: true },
+    };
+    if (d.type === 'ssh') bodyObj.timings_per_token = true;
+    const body = JSON.stringify(bodyObj);
 
+    const hasOtherRunning = Array.from(this.tasks.values()).some((t) => t.deviceId === d.id && t.status === 'running');
     const task: DelegateTaskInternal = {
       id,
       chatId,
@@ -2732,8 +2741,10 @@ export class DeviceManager extends EventEmitter {
       deviceName: d.name,
       model,
       prompt: prompt.slice(0, 400),
+      fullPrompt: prompt,
       thinking: '',
       output: '',
+      queued: hasOtherRunning || undefined,
       status: 'running',
       startedAt: Date.now(),
       abort,
@@ -2760,8 +2771,34 @@ export class DeviceManager extends EventEmitter {
       }
     };
 
+    // Serialize execution per device (1 active request per remote GPU at a time)
+    // so single-stream engines (lmx-engine) never deadlock and llama-server never
+    // splits/overflows its KV cache across overlapping workers.
+    const prevTurn = r.queueTail;
+    let releaseSlot!: () => void;
+    const mySlot = new Promise<void>((resolve) => { releaseSlot = resolve; });
+    r.queueTail = prevTurn.catch(() => undefined).then(() => mySlot);
+
     task.promise = (async () => {
       try {
+        // Wait for any earlier task on this same device, cancelling immediately if aborted.
+        await new Promise<void>((resolve, reject) => {
+          if (abort.signal.aborted) { reject(new Error('Aborted')); return; }
+          const onAbort = () => reject(new Error('Aborted'));
+          abort.signal.addEventListener('abort', onAbort, { once: true });
+          prevTurn.catch(() => undefined).then(() => {
+            abort.signal.removeEventListener('abort', onAbort);
+            if (abort.signal.aborted) reject(new Error('Aborted'));
+            else resolve();
+          });
+        });
+
+        if (task.queued) {
+          task.queued = undefined;
+          task.startedAt = Date.now();
+          this.notify();
+        }
+
         if (useLmx && r.lmx && r.lmxModel) {
           const out = await r.lmx.generate(
             {
@@ -2803,13 +2840,17 @@ export class DeviceManager extends EventEmitter {
             onDelta: (delta) => {
               if (delta.think) task.thinking += delta.text;
               else task.output += delta.text;
-              pushDelta();
+              pushDelta(delta.count ?? 1);
             },
           });
           task.output = out.text;
           task.thinking = out.thinking;
           if (out.tokS && out.tokS > 0) {
             task.tokS = Math.round(out.tokS * 10) / 10;
+            r.lastTokS = task.tokS;
+          } else if (firstTokAt && tokCount >= 2) {
+            const dt = Math.max(0.05, (Date.now() - firstTokAt) / 1000);
+            task.tokS = Math.round((tokCount / dt) * 10) / 10;
             r.lastTokS = task.tokS;
           }
         }
@@ -2822,6 +2863,8 @@ export class DeviceManager extends EventEmitter {
           task.finishedAt = Date.now();
         }
       } finally {
+        task.queued = undefined;
+        releaseSlot();
         this.emit('task', this.taskView(task));
         this.notify();
       }
@@ -2888,6 +2931,20 @@ export class DeviceManager extends EventEmitter {
       const prior = args.task ? this.tasks.get(args.task.trim()) : undefined;
       if (args.task && (!prior || !belongs(prior) || prior.status !== 'error')) {
         return { ok: false, title: 'Task cannot be replaced', text: 'The task to replace must be a failed task from this chat.' };
+      }
+      // Deduplicate identical in-flight prompt on the same device so a retrying model
+      // does not spawn duplicate workers for the exact same subtask.
+      const existing = !prior
+        ? Array.from(this.tasks.values()).find(
+            (t) => belongs(t) && t.deviceId === d.id && t.status === 'running' && (t.fullPrompt ?? t.prompt).trim() === prompt,
+          )
+        : undefined;
+      if (existing) {
+        return {
+          ok: true,
+          title: `Already running ${existing.id} on ${d.name}`,
+          text: `Task ${existing.id} with this same prompt is already running on ${d.id} ("${d.name}"). Call delegate(action="wait", task="${existing.id}") to collect its result instead of starting a duplicate.`,
+        };
       }
       const task = this.startBackgroundTask(turnId, d, prompt, args.system, maxTok, chatId, prior?.replaces ?? prior?.id);
       return {

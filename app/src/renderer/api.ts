@@ -448,6 +448,7 @@ export interface DelegateTaskView {
   output: string;
   prefillRead?: number;
   prefillTotal?: number;
+  queued?: boolean;
   status: 'running' | 'done' | 'error';
   startedAt: number;
   finishedAt?: number;

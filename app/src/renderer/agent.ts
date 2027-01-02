@@ -410,7 +410,8 @@ function applySubAgentState(el: HTMLElement, s: Step, task: DelegateTaskView | n
   if (phaseEl) {
     let phase = '';
     if (running) {
-      if (task?.output) phase = 'Writing…';
+      if (task?.queued) phase = 'Queued…';
+      else if (task?.output) phase = 'Writing…';
       else if (task?.thinking) phase = 'Thinking…';
       else if (task?.prefillTotal) {
         const pct = Math.min(99, Math.round((100 * (task.prefillRead ?? 0)) / Math.max(1, task.prefillTotal)));
@@ -488,9 +489,11 @@ function applySubAgentState(el: HTMLElement, s: Step, task: DelegateTaskView | n
   }
 
   const outEl = el.querySelector<HTMLElement>('.sa-out');
-  const prefillNote = task?.prefillTotal
-    ? `Reading prompt (${task.prefillRead ?? 0} / ${task.prefillTotal} tokens)…`
-    : 'Starting remote agent…';
+  const prefillNote = task?.queued
+    ? 'Queued — waiting for the previous task on this device…'
+    : task?.prefillTotal
+      ? `Reading prompt (${task.prefillRead ?? 0} / ${task.prefillTotal} tokens)…`
+      : 'Starting remote agent…';
   const outText = task
     ? (task.status === 'error'
       ? [task.error || 'Sub-agent failed.', task.output].filter(Boolean).join('\n\n')

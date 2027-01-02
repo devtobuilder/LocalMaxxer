@@ -240,7 +240,7 @@ function findDelegateTask(step: Step): DelegateTaskView | null {
 
 function delegateTaskSig(t: DelegateTaskView | null): string {
   if (!t) return '';
-  return `${t.id}:${t.status}:${t.prefillRead ?? 0}/${t.prefillTotal ?? 0}:${t.tokS ?? 0}:${t.thinking.length}:${t.thinking.slice(-80)}:${t.output.length}:${t.output.slice(-80)}:${t.error ?? ''}:${t.finishedAt ?? 0}`;
+  return `${t.id}:${t.status}:${t.queued ? 1 : 0}:${t.prefillRead ?? 0}/${t.prefillTotal ?? 0}:${t.tokS ?? 0}:${t.thinking.length}:${t.thinking.slice(-80)}:${t.output.length}:${t.output.slice(-80)}:${t.error ?? ''}:${t.finishedAt ?? 0}`;
 }
 
 function buildStepsParts(m: RemoteMsg): Part[] {
