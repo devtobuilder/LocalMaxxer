@@ -539,7 +539,7 @@ export class RemoteWebServer {
       const mime = MIME[ext] || 'application/octet-stream';
       res.writeHead(200, {
         'Content-Type': mime,
-        'Cache-Control': ext === '.html' ? 'no-store' : 'public, max-age=60',
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
         'X-Content-Type-Options': 'nosniff',
       });
       fs.createReadStream(full).pipe(res);
