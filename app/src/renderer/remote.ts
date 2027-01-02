@@ -49,6 +49,8 @@ interface RemoteSnapshot {
     summary?: string;
     summaryUpTo?: number;
     ctxUsed?: number;
+    ctxParts?: { system: number; tools: number; calls: number; chat: number };
+    cacheReusePct?: number;
     autoMode?: boolean;
     autonomous?: unknown;
     progressMarkdown?: string;
@@ -80,6 +82,7 @@ let sseConnected = false;
 let drawerOpen = false;
 let stagesOpen = false;
 let progressModalOpen = false;
+let ctxModalOpen = false;
 let lastRenderedSig = '';
 let es: EventSource | null = null;
 
@@ -330,15 +333,102 @@ function renderProjectBarEl(st: ProjectState, chatId: string): HTMLElement {
 let appRoot: HTMLElement | null = null;
 let sideListEl: HTMLElement | null = null;
 let headTitleEl: HTMLElement | null = null;
-let headStatusEl: HTMLElement | null = null;
+let ctxBtnEl: HTMLButtonElement | null = null;
 let transcriptEl: HTMLElement | null = null;
 let msgsEl: HTMLElement | null = null;
 let projectBarSlot: HTMLElement | null = null;
 let composeInput: HTMLTextAreaElement | null = null;
 let sendBtn: HTMLButtonElement | null = null;
-let autoBtn: HTMLButtonElement | null = null;
-let ctxLabelEl: HTMLElement | null = null;
 let modalSlot: HTMLElement | null = null;
+
+function makeSmallRingSvg(frac: number): SVGSVGElement {
+  const r = 7;
+  const circ = 2 * Math.PI * r;
+  const ring = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  ring.setAttribute('viewBox', '0 0 18 18');
+  ring.setAttribute('width', '16');
+  ring.setAttribute('height', '16');
+  ring.setAttribute('class', 'ring');
+  ring.innerHTML = `<circle cx="9" cy="9" r="${r}" class="ring-bg"/><circle cx="9" cy="9" r="${r}" class="ring-fg" stroke-dasharray="${(Math.max(0.005, frac) * circ).toFixed(2)} ${circ.toFixed(2)}" transform="rotate(-90 9 9)"/>`;
+  return ring;
+}
+
+function makeBigRingSvg(frac: number): SVGSVGElement {
+  const size = 92;
+  const r = (size - 8) / 2;
+  const circ = 2 * Math.PI * r;
+  const big = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  big.setAttribute('viewBox', `0 0 ${size} ${size}`);
+  big.setAttribute('width', String(size));
+  big.setAttribute('height', String(size));
+  big.setAttribute('class', `ctx-ring ${frac >= 0.95 ? 'full' : frac >= 0.8 ? 'warn' : ''}`);
+  big.innerHTML = `<circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-bg" stroke-width="8"/><circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-fg" stroke-width="8" stroke-dasharray="${(Math.max(0.003, frac) * circ).toFixed(2)} ${circ.toFixed(2)}" transform="rotate(-90 ${size / 2} ${size / 2})"/>`;
+  return big;
+}
+
+function renderCtxDialog(): HTMLElement {
+  const active = snap?.activeChat;
+  const total = snap?.ctxRoom || 65536;
+  const used = active?.ctxUsed ?? snap?.ctxUsed ?? 0;
+  const frac = Math.max(0, Math.min(1, used / Math.max(1, total)));
+  const p = used ? active?.ctxParts : undefined;
+  const known = p ? p.system + p.tools + p.calls + p.chat : 0;
+  const every: [string, string, number][] = p
+    ? [['sys', 'System prompt', p.system], ['tools', 'Tool definitions', p.tools], ['calls', 'Tool calls and results', p.calls], ['chat', 'Messages', p.chat + Math.max(0, used - known)]]
+    : [];
+  const rows = every.filter((x) => x[2] >= 1);
+  const short1 = (n: number) => (n >= 1000 ? `${fmt(n / 1000, n >= 100_000 ? 0 : 1)}K` : fmt(Math.round(n)));
+  const split = rows.length
+    ? h('div', { class: 'ctx-split' },
+        h('div', { class: 'ctx-bar' }, ...rows.map(([k, , n]) => { const seg = h('span', { class: `ctx-seg ${k}` }); seg.style.width = `${Math.max(0.6, (100 * n) / Math.max(total, used))}%`; return seg; })),
+        ...rows.map(([k, label, n]) => h('div', { class: 'ctx-row' }, h('span', { class: `ctx-key ${k}` }), h('span', { class: 'ctx-name' }, label), h('span', { class: 'ctx-num' }, short1(n)))))
+    : null;
+  const canCompact = Boolean(active && active.messages.length > 1 && !snap?.busy);
+
+  return h('div', {
+    class: 'remote-modal-bg',
+    onclick: (e: Event) => {
+      if (e.target === e.currentTarget) { ctxModalOpen = false; renderApp(true); }
+    },
+  },
+    h('div', { class: 'card remote-ctx-dialog' },
+      h('div', { class: 'remote-modal-head' },
+        h('span', null, 'Context & Model'),
+        h('button', {
+          class: 'btn btn-sm btn-ghost',
+          type: 'button',
+          onclick: () => { ctxModalOpen = false; renderApp(true); },
+        }, icon('close', 14)),
+      ),
+      h('div', { class: 'remote-ctx-body' },
+        h('div', { class: 'ctx-pop-top' },
+          h('div', { class: 'cx-ring-wrap sm' }, makeBigRingSvg(frac), h('div', { class: 'cx-ring-mid' }, h('div', { class: 'cx-pct' }, `${fmt(frac * 100)}%`), h('div', { class: 'cx-pct-sub' }, 'used'))),
+          h('div', { class: 'ctx-pop-text' },
+            h('div', { class: 'ctx-pop-big' }, `${fmt(used)} / ${fmtCtx(total)} tokens`),
+            h('div', { class: 'ctx-pop-sub' }, `${fmt(Math.max(0, total - used))} tokens left in this chat`),
+            h('div', { class: 'ctx-pop-sub remote-model-line' },
+              h('span', { class: `status-dot ${sseConnected ? 'ok' : 'bad'}` }),
+              h('span', null, `Model: ${snap?.modelName || 'None loaded'} · ${sseConnected ? 'Connected' : 'Reconnecting…'}`),
+            ),
+            active?.cacheReusePct !== undefined ? h('div', { class: 'ctx-pop-sub' }, `Last reply reused ${active.cacheReusePct}% from cache`) : null,
+          ),
+        ),
+        split,
+        h('div', { class: 'ctx-pop-note' }, active?.summary ? 'This chat was compacted before. The summary carries over.' : 'When a chat gets long, compacting turns older messages into a short summary so you can keep going.'),
+        h('button', {
+          class: 'btn btn-sm btn-ghost ctx-pop-btn',
+          type: 'button',
+          disabled: !canCompact,
+          onclick: () => {
+            ctxModalOpen = false;
+            renderApp(true);
+            void postAction({ type: 'compact', chatId: active?.id });
+          },
+        }, icon('compress', 14), 'Compact chat'),
+      ),
+    ),
+  );
+}
 
 function mountShell() {
   if (appRoot) return;
@@ -369,7 +459,12 @@ function mountShell() {
   );
 
   headTitleEl = h('div', { class: 'remote-chat-title' }, 'LocalMaxxer');
-  headStatusEl = h('div', { class: 'status-pill' }, h('span', { class: 'status-dot' }), h('span', null, 'Connecting…'));
+  ctxBtnEl = h('button', {
+    class: 'ctx-btn remote-ctx-btn',
+    type: 'button',
+    title: 'Context & model details',
+    onclick: () => { ctxModalOpen = !ctxModalOpen; renderApp(true); },
+  }, makeSmallRingSvg(0), h('span', null, '0 / 64K')) as HTMLButtonElement;
 
   const chatHead = h('div', { class: 'chat-head' },
     h('div', { class: 'remote-head-left' },
@@ -381,7 +476,7 @@ function mountShell() {
       }, icon('sidebar', 16)),
       headTitleEl,
     ),
-    h('div', { class: 'remote-head-right' }, headStatusEl),
+    h('div', { class: 'remote-head-right' }, ctxBtnEl),
   );
 
   msgsEl = h('div', { class: 'msgs' });
@@ -424,21 +519,9 @@ function mountShell() {
     onclick: doSend,
   }, icon('send', 16)) as HTMLButtonElement;
 
-  autoBtn = h('button', {
-    class: 'remote-pill-btn',
-    type: 'button',
-    onclick: () => void postAction({ type: 'toggle_autonomous', on: !snap?.autoModeOn }),
-  }, icon('repeat', 13), h('span', null, 'Autonomous')) as HTMLButtonElement;
-
-  ctxLabelEl = h('span', { class: 'remote-ctx-pill' });
-
   const composer = h('div', { class: 'composer' },
     projectBarSlot,
     h('div', { class: 'composer-box' }, composeInput, sendBtn),
-    h('div', { class: 'remote-compose-bar' },
-      h('div', { class: 'remote-compose-left' }, autoBtn),
-      ctxLabelEl,
-    ),
   );
 
   const chatPane = h('main', { class: 'chat' }, chatHead, transcriptEl, composer);
@@ -468,11 +551,16 @@ function renderApp(force = false) {
 
   // Header & composer controls (lightweight, always safe to update)
   headTitleEl!.textContent = active?.title || 'LocalMaxxer';
-  headStatusEl!.className = `status-pill ${sseConnected ? 'ok' : 'bad'}`;
-  headStatusEl!.replaceChildren(
-    h('span', { class: 'status-dot' }),
-    h('span', null, sseConnected ? (snap.modelName || 'Connected') : 'Reconnecting…'),
-  );
+  if (ctxBtnEl) {
+    const used = active?.ctxUsed ?? snap.ctxUsed ?? 0;
+    const room = snap.ctxRoom || 65536;
+    const frac = Math.max(0, Math.min(1, used / Math.max(1, room)));
+    ctxBtnEl.classList.toggle('warn', frac >= 0.8);
+    ctxBtnEl.classList.toggle('full', frac >= 0.95);
+    ctxBtnEl.classList.toggle('offline', !sseConnected);
+    ctxBtnEl.title = `${snap.modelName ? `${snap.modelName} · ` : ''}${fmt(used)} / ${fmt(room)} tokens (${fmt(frac * 100)}%)`;
+    ctxBtnEl.replaceChildren(makeSmallRingSvg(frac), h('span', null, `${fmtCtx(used)} / ${fmtCtx(room)}`));
+  }
 
   if (composeInput) {
     composeInput.placeholder = snap.modelName ? `Message ${snap.modelName}…` : 'Message LocalMaxxer…';
@@ -481,15 +569,6 @@ function renderApp(force = false) {
     sendBtn.className = `send-btn ${snap.busy ? 'busy' : ''}`;
     sendBtn.setAttribute('aria-label', snap.busy ? 'Stop' : 'Send');
     sendBtn.replaceChildren(icon(snap.busy ? 'stop' : 'send', 16));
-  }
-  if (autoBtn) {
-    const autoOn = Boolean(active?.autoMode || proj || snap.autoModeOn);
-    autoBtn.className = `remote-pill-btn ${autoOn ? 'on' : ''}`;
-  }
-  if (ctxLabelEl) {
-    const used = active?.ctxUsed ?? snap.ctxUsed ?? 0;
-    const room = snap.ctxRoom || 65536;
-    ctxLabelEl.textContent = `${fmtCtx(used)} / ${fmtCtx(room)} ctx`;
   }
 
   // Sidebar chat list
@@ -518,8 +597,10 @@ function renderApp(force = false) {
     clear(projectBarSlot!);
   }
 
-  // PROGRESS.md modal
-  if (progressModalOpen && proj) {
+  // Modals (Context & Model dialog or PROGRESS.md viewer)
+  if (ctxModalOpen) {
+    modalSlot!.replaceChildren(renderCtxDialog());
+  } else if (progressModalOpen && proj) {
     const md = active?.progressMarkdown || renderProgressMarkdown(proj);
     const body = h('div', { class: 'md remote-modal-body' });
     body.append(renderMarkdown(md));

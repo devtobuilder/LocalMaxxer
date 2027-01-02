@@ -222,6 +222,58 @@ html, body.remote-body {
   gap: 6px;
 }
 
+.remote-ctx-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.remote-ctx-btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.remote-ctx-btn.offline {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+
+.remote-ctx-dialog {
+  width: 100%;
+  max-width: 360px;
+  overflow: hidden;
+}
+
+.remote-ctx-body {
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.remote-model-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.remote-model-line .status-dot.ok {
+  background: var(--ok);
+}
+
+.remote-model-line .status-dot.bad {
+  background: var(--bad);
+}
+
 .remote-lock {
   height: 100dvh;
   display: grid;
