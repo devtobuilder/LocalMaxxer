@@ -306,6 +306,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let remoteSyncTimer: number | null = null;
   let remoteLastSync = 0;
   let remoteWait: { text: string; pct: number | null; sweep: boolean } | null = null;
+  let remoteLastTextAt = 0;
   const browsers = new Map<string, BrowserInfo>();
   let browserFor = '';
   function syncBrowser() {
@@ -425,6 +426,28 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       thinking: t.thinking.length > 600 ? `${t.thinking.slice(0, 600)}…` : t.thinking,
       output: t.output.length > 1500 ? `${t.output.slice(0, 1500)}…` : t.output,
     }));
+    const compactingNow = active?.kind === 'compact' && active.chat === c;
+    const autoRunningNow = Boolean(c?.autonomous && (c.autonomous.phase === 'running' || c.autonomous.phase === 'planning'));
+    const lastOrigMsg = c?.messages[c.messages.length - 1];
+    const cutNow = Boolean(lastOrigMsg?.cutoff);
+    const nearNow = Boolean(c && c.messages.length > 1 && (c.ctxUsed ?? 0) / Math.max(1, room) >= 0.8);
+    const compactBanner = compactingNow
+      ? {
+          kind: 'compacting' as const,
+          text: `${c?.autonomous && activeStage(c.autonomous) ? `Rolling over context for ${activeStage(c.autonomous)!.id}…` : 'Compacting this chat…'}${active!.tokens ? ` ${fmt(active!.tokens)} tokens` : active!.fold?.read ? ` reading ${active!.fold.read}%` : ''}`,
+        }
+      : cutNow
+        ? { kind: 'cut' as const, text: 'The context is full, so the last reply was cut off. Compact the chat to keep going.' }
+        : nearNow && !autoRunningNow
+          ? { kind: 'near' as const, text: `This chat uses ${fmt((100 * (c?.ctxUsed ?? 0)) / Math.max(1, room))}% of its context. Compact it to keep going smoothly.` }
+          : null;
+    const streamingText = Boolean(
+      active?.kind === 'chat'
+      && active.chat === c
+      && !remoteWait
+      && !compactingNow
+      && performance.now() - remoteLastTextAt < 1400,
+    );
     return {
       updatedAt: Date.now(),
       theme: document.documentElement.dataset.theme === 'light' ? 'light' as const : 'dark' as const,
@@ -432,7 +455,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ctxRoom: room,
       ctxUsed: c?.ctxUsed ?? 0,
       busy: Boolean(active),
-      wait: active ? remoteWait : null,
+      wait: active?.kind === 'chat' ? remoteWait : null,
+      compactBanner,
+      streamingText,
       supBusy,
       supReady: Boolean(supStatus?.ready),
       autoModeOn: chatAuto(),
@@ -5648,6 +5673,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       const stage = c?.autonomous ? activeStage(c.autonomous) : null;
       const prefix = stage ? `Rolling over context for ${stage.id}…` : 'Compacting this chat…';
       compactBar.replaceChildren(h('span', { class: 'spinner-sm' }), h('span', null, `${prefix} ${active!.tokens ? `${fmt(active!.tokens)} tokens` : active!.fold?.read ? `reading ${active!.fold.read}%` : ''}`));
+      scheduleRemoteSync(false);
       return;
     }
     compactBar.replaceChildren(
@@ -6155,6 +6181,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           active.thinkAt = null;
         }
       } else {
+        remoteLastTextAt = now;
         addText(active.msg, active.turn, m.text);
       }
       countTokens(m.count ?? 1);
