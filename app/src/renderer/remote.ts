@@ -238,7 +238,18 @@ function findDelegateTask(step: Step): DelegateTaskView | null {
 function buildStepsParts(m: RemoteMsg): Part[] {
   const want: Part[] = [];
   const steps = m.steps ?? [];
-  const lastTextIdx = m.live ? steps.map((x) => x.t).lastIndexOf('text') : -1;
+  // Match desktop: only show streaming caret on the final step when it is actively streaming text (not while tools or wait bar are running)
+  const lastNonEmptyIdx = (() => {
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const s = steps[i];
+      if (s.t === 'tool') return i;
+      if (s.t === 'text' && s.text?.trim() && !s.hush) return i;
+    }
+    return -1;
+  })();
+  const streamAt = m.live && !snap?.wait && lastNonEmptyIdx >= 0 && steps[lastNonEmptyIdx]?.t === 'text'
+    ? lastNonEmptyIdx
+    : -1;
   let run: Step[] = [];
   let runAt = 0;
 
@@ -269,7 +280,7 @@ function buildStepsParts(m: RemoteMsg): Part[] {
     if (s.t === 'text') {
       if (!s.text?.trim() || s.hush) return;
       flush();
-      const streaming = i === lastTextIdx;
+      const streaming = i === streamAt;
       const parsed = formatAutonomousDisplayText(s.text);
       if (parsed.visible) {
         want.push({
@@ -316,7 +327,7 @@ function buildStepsParts(m: RemoteMsg): Part[] {
   flush();
 
   if (!want.length && m.text) {
-    const streaming = Boolean(m.live);
+    const streaming = Boolean(m.live && !snap?.wait);
     const parsed = formatAutonomousDisplayText(m.text);
     if (parsed.visible) {
       want.push({
