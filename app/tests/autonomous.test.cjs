@@ -329,3 +329,61 @@ test('tracks zero-edit and identical-test-failure rollovers and persists Cloud S
   assert.equal(state.activeIndex, 1);
   assert.equal(state.lastSupervisorAdvice, undefined);
 });
+
+test('detects oscillating test failure counts (7 -> 6 -> 7) and auto-pauses cleanly after exhausting supervisor calls', async () => {
+  const auto = await loadAutonomous();
+  let state = auto.setProjectStages(
+    auto.createInitialProjectState('chat_osc', 'Build and verify app'),
+    [{ title: 'Verify core module', objective: 'Pass unit tests', verification: 'npm test' }],
+  );
+
+  // General-purpose spec/docs research rule is present in stage system note
+  assert.match(auto.buildStageSystemNote(state), /stop guessing from memory/i);
+
+  const policy = {
+    mode: 'on_stuck',
+    zeroEditThreshold: 3,
+    sameTestThreshold: 3,
+    rolloverThreshold: 6,
+    maxCallsPerStage: 1,
+    cooldownRollovers: 3,
+  };
+
+  const makeTurn = (passed, failed) => {
+    const steps = [
+      { t: 'tool', turn: 0, name: 'edit', kind: 'edit', status: 'done', path: 'src/core.ts' },
+      { t: 'tool', turn: 1, name: 'shell', kind: 'exec', status: 'done', args: { command: 'npm test' }, detail: `test result: FAILED. ${passed} passed; ${failed} failed; 0 ignored` },
+    ];
+    return { steps, harvest: auto.harvestStepProgress(steps) };
+  };
+
+  // Best improves 7 -> 6, then oscillates 7 -> 6 -> 7 without beating 6
+  for (const [p, f] of [[50, 7], [51, 6], [50, 7], [51, 6], [50, 7]]) {
+    const t = makeTurn(p, f);
+    state = auto.recordRolloverTelemetry(state, t.harvest, t.steps);
+  }
+  const oscTrigger = auto.shouldEscalateToSupervisor(state, policy);
+  assert.equal(oscTrigger.shouldEscalate, true);
+  assert.match(oscTrigger.reason, /oscillating without improving past 6 failed/);
+
+  // Exhaust the single allowed supervisor call
+  state = auto.applySupervisorAdviceToProject(state, {
+    stageId: 'S1',
+    provider: 'gemini',
+    providerLabel: 'Gemini Plan',
+    diagnosis: 'Oscillating on 6-7 failures.',
+    directive: 'Fix the failing assertions one by one.',
+    action: 'steer',
+    at: Date.now(),
+  });
+
+  // Still oscillating for 3 more rollovers after exhausting supervisor calls -> auto-pause!
+  for (const [p, f] of [[50, 7], [51, 6], [50, 7]]) {
+    const t = makeTurn(p, f);
+    state = auto.recordRolloverTelemetry(state, t.harvest, t.steps);
+  }
+  const pauseDecision = auto.shouldEscalateToSupervisor(state, policy);
+  assert.equal(pauseDecision.shouldEscalate, false);
+  assert.equal(pauseDecision.shouldPause, true);
+  assert.match(pauseDecision.reason, /still stalled after 1 Cloud Supervisor intervention/i);
+});

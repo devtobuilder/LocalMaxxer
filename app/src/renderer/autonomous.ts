@@ -24,6 +24,7 @@ export interface SupervisorTriggerPolicy {
 
 export interface SupervisorTriggerDecision {
   shouldEscalate: boolean;
+  shouldPause?: boolean;
   reason?: string;
 }
 
@@ -41,6 +42,8 @@ export interface ProjectStage {
   zeroEditRollovers?: number;
   sameTestFailRollovers?: number;
   lastTestSignature?: string;
+  bestFailCount?: number;
+  rolloversWithoutNewBest?: number;
   supervisorCalls?: number;
   rolloversSinceSupervisor?: number;
 }
@@ -179,6 +182,8 @@ export function hydrateProjectState(raw: unknown): ProjectState | null {
       zeroEditRollovers: Number(s.zeroEditRollovers) || 0,
       sameTestFailRollovers: Number(s.sameTestFailRollovers) || 0,
       lastTestSignature: typeof s.lastTestSignature === 'string' && s.lastTestSignature ? s.lastTestSignature : undefined,
+      bestFailCount: typeof s.bestFailCount === 'number' && Number.isFinite(s.bestFailCount) ? s.bestFailCount : undefined,
+      rolloversWithoutNewBest: Number(s.rolloversWithoutNewBest) || 0,
       supervisorCalls: Number(s.supervisorCalls) || 0,
       rolloversSinceSupervisor: Number(s.rolloversSinceSupervisor) || 0,
     }));
@@ -617,21 +622,38 @@ export function extractTestSignature(steps: Step[] | undefined, fallbackText = '
   return null;
 }
 
+export function extractFailCount(sig: string | null): number | null {
+  if (!sig) return null;
+  const m = /(\d+)\s+failed\b/i.exec(sig);
+  return m ? Number(m[1]) : null;
+}
+
 export function recordRolloverTelemetry(state: ProjectState, harvest: StepHarvest, steps?: Step[], turnText = ''): ProjectState {
   const cur = activeStage(state);
   if (!cur) return state;
   const madeEdit = harvest.editedFiles.length > 0;
   const testSig = extractTestSignature(steps, turnText);
+  const failCount = extractFailCount(testSig);
   const stages = state.stages.map((s, idx) => {
     if (idx !== state.activeIndex) return s;
     const zeroEditRollovers = madeEdit ? 0 : (s.zeroEditRollovers ?? 0) + 1;
     let sameTestFailRollovers = s.sameTestFailRollovers ?? 0;
     let lastTestSignature = s.lastTestSignature;
+    let bestFailCount = s.bestFailCount;
+    let rolloversWithoutNewBest = s.rolloversWithoutNewBest ?? 0;
     if (testSig) {
       if (lastTestSignature && lastTestSignature === testSig) sameTestFailRollovers += 1;
       else {
         lastTestSignature = testSig;
         sameTestFailRollovers = 1;
+      }
+      if (failCount != null && failCount > 0) {
+        if (bestFailCount == null || failCount < bestFailCount) {
+          bestFailCount = failCount;
+          rolloversWithoutNewBest = 0;
+        } else {
+          rolloversWithoutNewBest += 1;
+        }
       }
     } else if (madeEdit) {
       sameTestFailRollovers = 0;
@@ -641,6 +663,8 @@ export function recordRolloverTelemetry(state: ProjectState, harvest: StepHarves
       zeroEditRollovers,
       sameTestFailRollovers,
       lastTestSignature,
+      bestFailCount,
+      rolloversWithoutNewBest,
       rolloversSinceSupervisor: (s.rolloversSinceSupervisor ?? 0) + 1,
     };
   });
@@ -657,37 +681,40 @@ export function shouldEscalateToSupervisor(
   if (!cur) return { shouldEscalate: false };
 
   const calls = cur.supervisorCalls ?? 0;
-  if (calls >= Math.max(1, policy.maxCallsPerStage)) return { shouldEscalate: false };
-
+  const maxCalls = Math.max(1, policy.maxCallsPerStage);
+  const cooldown = Math.max(1, policy.cooldownRollovers);
   const since = cur.rolloversSinceSupervisor ?? cur.rollovers ?? 0;
-  if (calls > 0 && since < Math.max(1, policy.cooldownRollovers)) {
+
+  if (calls > 0 && since < cooldown) {
     return { shouldEscalate: false };
   }
 
+  let stallReason: string | undefined;
   const zeroEdits = cur.zeroEditRollovers ?? 0;
-  if (zeroEdits >= Math.max(1, policy.zeroEditThreshold)) {
-    return {
-      shouldEscalate: true,
-      reason: `${zeroEdits} consecutive rollovers with 0 file edits on ${cur.id}`,
-    };
-  }
-
   const sameFails = cur.sameTestFailRollovers ?? 0;
-  if (cur.lastTestSignature && sameFails >= Math.max(1, policy.sameTestThreshold)) {
+  const noNewBest = cur.rolloversWithoutNewBest ?? 0;
+
+  if (zeroEdits >= Math.max(1, policy.zeroEditThreshold)) {
+    stallReason = `${zeroEdits} consecutive rollovers with 0 file edits on ${cur.id}`;
+  } else if (cur.lastTestSignature && sameFails >= Math.max(1, policy.sameTestThreshold)) {
+    stallReason = `test failures unchanged (${cur.lastTestSignature}) across ${sameFails} rollovers on ${cur.id}`;
+  } else if (cur.bestFailCount != null && cur.bestFailCount > 0 && noNewBest >= Math.max(1, policy.sameTestThreshold)) {
+    stallReason = `test failures oscillating without improving past ${cur.bestFailCount} failed across ${noNewBest} rollovers on ${cur.id}`;
+  } else if (since >= Math.max(2, policy.rolloverThreshold)) {
+    stallReason = `${since} rollovers on ${cur.id} without completing the stage`;
+  }
+
+  if (!stallReason) return { shouldEscalate: false };
+
+  if (calls >= maxCalls) {
     return {
-      shouldEscalate: true,
-      reason: `test failures unchanged (${cur.lastTestSignature}) across ${sameFails} rollovers on ${cur.id}`,
+      shouldEscalate: false,
+      shouldPause: true,
+      reason: `Paused on ${cur.id} (${cur.title}): still stalled after ${calls} Cloud Supervisor intervention${calls === 1 ? '' : 's'} (${stallReason}). Click Ask Supervisor or send guidance to continue.`,
     };
   }
 
-  if (since >= Math.max(2, policy.rolloverThreshold)) {
-    return {
-      shouldEscalate: true,
-      reason: `${since} rollovers on ${cur.id} without completing the stage`,
-    };
-  }
-
-  return { shouldEscalate: false };
+  return { shouldEscalate: true, reason: stallReason };
 }
 
 export function applySupervisorAdviceToProject(
@@ -703,6 +730,7 @@ export function applySupervisorAdviceToProject(
       rolloversSinceSupervisor: 0,
       zeroEditRollovers: 0,
       sameTestFailRollovers: 0,
+      rolloversWithoutNewBest: 0,
     };
   });
   return {
@@ -994,6 +1022,7 @@ export function buildStageSystemNote(state: ProjectState): string {
     [
       'Execution Rules:',
       '- Focus on completing and verifying the ACTIVE STAGE right now using your tools. Never stop to ask permission to proceed or output a "Next Steps" list and stop.',
+      '- If an external library API, protocol, specification, or failing test disagrees with your expectation across multiple attempts, stop guessing from memory: look up the authoritative documentation or spec once (using your web/browser research tool if available, or reading the relevant local source/docs), save the verified rule in a workspace file, and apply edits directly with your file-editing tool rather than ad-hoc shell one-liners.',
       '- If you discover the project needs additional stages (e.g., extra overlays, subsystems, or assets), include them in `add_stages` inside `<stage_handoff>` so the roadmap expands dynamically.',
       '- Only stop and ask the user if you hit a genuine external blocker or ambiguity that cannot be resolved from the workspace; if so, write `QUESTION: <your question>`.',
       '- When the ACTIVE STAGE is complete and verified (or if you need a clean checkpoint before continuing), end your reply with:',
