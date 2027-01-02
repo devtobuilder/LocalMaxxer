@@ -1,6 +1,21 @@
 import { h, clear, icon, logo, fmt } from './dom.js';
 import { renderMarkdown } from './markdown.js';
-import { type Step, type ToolHandlers, toolGroup, toolRow } from './agent.js';
+import { streamMarkdown, endStream } from './stream.js';
+import {
+  type Step,
+  type ToolHandlers,
+  delegateTaskId,
+  isSubAgentStep,
+  patchSubAgentCard,
+  patchToolGroup,
+  patchToolRow,
+  subAgentCard,
+  toolGroup,
+  toolRow,
+} from './agent.js';
+import type { DelegateTaskView } from './api.js';
+import { type Part, settle } from './parts.js';
+import { type PlanState, planPart } from './plan.js';
 import {
   type ProjectState,
   type SupervisorAdvice,
@@ -10,6 +25,18 @@ import {
   renderProgressMarkdown,
 } from './autonomous.js';
 
+interface RemoteStats {
+  tokens: number;
+  ttft_ms: number;
+  tok_s: number;
+  prompt_tokens: number;
+  prefilled_tokens: number;
+  actions?: number;
+  files_changed?: number;
+  lines_added?: number;
+  lines_removed?: number;
+}
+
 interface RemoteMsg {
   role: 'user' | 'assistant';
   text: string;
@@ -18,6 +45,9 @@ interface RemoteMsg {
   live?: boolean;
   cancelled?: boolean;
   agent?: boolean;
+  plan?: PlanState;
+  stats?: RemoteStats;
+  skills?: string[];
   steps?: Step[];
   auto?: boolean;
   supervisor?: SupervisorAdvice & { trigger?: string; ms?: number };
@@ -57,6 +87,7 @@ interface RemoteSnapshot {
     progressMarkdown?: string;
     messages: RemoteMsg[];
   } | null;
+  delegateTasks?: DelegateTaskView[];
 }
 
 interface AuthStatus {
@@ -70,6 +101,7 @@ interface AuthStatus {
 
 const shell = document.getElementById('shell')!;
 const openToolGroups = new Set<string>();
+const thinkShown = new WeakMap<HTMLElement, string>();
 const noopToolHandlers: ToolHandlers = {
   decide: () => {},
   answer: () => {},
@@ -84,7 +116,6 @@ let drawerOpen = false;
 let stagesOpen = false;
 let progressModalOpen = false;
 let ctxModalOpen = false;
-let lastRenderedSig = '';
 let es: EventSource | null = null;
 
 async function postAction(payload: Record<string, unknown>): Promise<boolean> {
@@ -102,6 +133,35 @@ async function postAction(payload: Record<string, unknown>): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function fmtCtx(n: number): string {
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}K` : String(n);
+}
+
+function makeSmallRingSvg(frac: number): SVGSVGElement {
+  const r = 7;
+  const circ = 2 * Math.PI * r;
+  const ring = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  ring.setAttribute('viewBox', '0 0 18 18');
+  ring.setAttribute('width', '16');
+  ring.setAttribute('height', '16');
+  ring.setAttribute('class', 'ring');
+  ring.innerHTML = `<circle cx="9" cy="9" r="${r}" class="ring-bg" fill="none"/><circle cx="9" cy="9" r="${r}" class="ring-fg" fill="none" stroke-dasharray="${(Math.max(0.005, frac) * circ).toFixed(2)} ${circ.toFixed(2)}" transform="rotate(-90 9 9)"/>`;
+  return ring;
+}
+
+function makeBigRingSvg(frac: number): SVGSVGElement {
+  const size = 92;
+  const r = (size - 8) / 2;
+  const circ = 2 * Math.PI * r;
+  const big = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  big.setAttribute('viewBox', `0 0 ${size} ${size}`);
+  big.setAttribute('width', String(size));
+  big.setAttribute('height', String(size));
+  big.setAttribute('class', `ctx-ring ${frac >= 0.95 ? 'full' : frac >= 0.8 ? 'warn' : ''}`);
+  big.innerHTML = `<circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-bg" fill="none" stroke-width="8"/><circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-fg" fill="none" stroke-width="8" stroke-dasharray="${(Math.max(0.003, frac) * circ).toFixed(2)} ${circ.toFixed(2)}" transform="rotate(-90 ${size / 2} ${size / 2})"/>`;
+  return big;
 }
 
 function handoffCard(parsed: ReturnType<typeof formatAutonomousDisplayText>): HTMLElement | null {
@@ -132,20 +192,171 @@ function handoffCard(parsed: ReturnType<typeof formatAutonomousDisplayText>): HT
   return null;
 }
 
-function renderThink(m: RemoteMsg): HTMLElement | null {
-  if (!m.reasoning) return null;
+function patchThinkSlot(slot: HTMLElement, m: RemoteMsg) {
+  if (!m.reasoning) {
+    if (slot.childElementCount) clear(slot);
+    return;
+  }
   const running = Boolean(m.live && m.thinkMs === undefined);
+  const prev = slot.querySelector('details.think') as HTMLDetailsElement | null;
+  const body = prev?.querySelector<HTMLElement>('.think-body');
+  if (prev && body && prev.classList.contains('running') === running) {
+    if (thinkShown.get(body) !== m.reasoning) {
+      if (running) streamMarkdown(body, m.reasoning);
+      else {
+        endStream(body);
+        body.replaceChildren(renderMarkdown(m.reasoning));
+      }
+      thinkShown.set(body, m.reasoning);
+    }
+    return;
+  }
   const label = running
     ? h('span', { class: 'think-live' }, 'Thinking')
     : h('span', null, m.thinkMs !== undefined ? `Thought for ${fmt(m.thinkMs / 1000, 1)} s` : 'Thoughts');
-  const body = h('div', { class: 'md think-body' });
-  body.append(renderMarkdown(m.reasoning));
+  const nb = h('div', { class: 'md think-body' });
+  if (running) streamMarkdown(nb, m.reasoning);
+  else nb.append(renderMarkdown(m.reasoning));
+  thinkShown.set(nb, m.reasoning);
   const d = h('details', { class: `think ${running ? 'running' : ''}` },
     h('summary', null, icon('brain', 13), label, h('span', { class: 'think-chev' }, icon('chevron', 13))),
-    body,
+    nb,
   ) as HTMLDetailsElement;
-  if (running) d.open = true;
-  return d;
+  if (prev) d.open = prev.open;
+  else if (running) d.open = true;
+  slot.replaceChildren(d);
+}
+
+const stepSig = (s: Step) => JSON.stringify(s, (_k, v) => (typeof v === 'string' && v.length > 160 ? `${v.length}:${v.slice(0, 60)}:${v.slice(-60)}` : v));
+
+function findDelegateTask(step: Step): DelegateTaskView | null {
+  const tid = delegateTaskId(step);
+  if (!tid) return null;
+  return (snap?.delegateTasks ?? []).find((t) => t.id === tid) ?? null;
+}
+
+function buildStepsParts(m: RemoteMsg): Part[] {
+  const want: Part[] = [];
+  const steps = m.steps ?? [];
+  const lastTextIdx = m.live ? steps.map((x) => x.t).lastIndexOf('text') : -1;
+  let run: Step[] = [];
+  let runAt = 0;
+
+  const flush = () => {
+    if (!run.length) return;
+    const r = run;
+    if (r.length === 1 && isSubAgentStep(r[0])) {
+      const s = r[0];
+      const task = findDelegateTask(s);
+      want.push({
+        key: `sa${runAt}`,
+        sig: `${stepSig(s)}:${task?.status ?? ''}:${task?.output?.length ?? 0}:${task?.thinking?.length ?? 0}`,
+        make: () => subAgentCard(s, task),
+        patch: (el) => patchSubAgentCard(el, s, task),
+      });
+    } else {
+      want.push({
+        key: `t${runAt}`,
+        sig: r.map(stepSig).join('\n'),
+        make: () => (r.length === 1 ? toolRow(r[0], noopToolHandlers) : toolGroup(r, noopToolHandlers, openToolGroups)),
+        patch: (el) => (r.length === 1 ? patchToolRow(el, r[0]) : patchToolGroup(el, r, noopToolHandlers)),
+      });
+    }
+    run = [];
+  };
+
+  steps.forEach((s, i) => {
+    if (s.t === 'text') {
+      if (!s.text?.trim() || s.hush) return;
+      flush();
+      const streaming = i === lastTextIdx;
+      const parsed = formatAutonomousDisplayText(s.text);
+      if (parsed.visible) {
+        want.push({
+          key: `x${i}`,
+          sig: `${streaming ? 1 : 0}:${parsed.visible}`,
+          make: () => {
+            const md = h('div', { class: `md ${streaming ? 'streaming' : ''}` });
+            if (streaming) streamMarkdown(md, parsed.visible);
+            else md.append(renderMarkdown(parsed.visible));
+            return md;
+          },
+          patch: (el) => {
+            if (!el.classList.contains('md')) return false;
+            el.classList.toggle('streaming', streaming);
+            if (streaming) streamMarkdown(el, parsed.visible);
+            else {
+              endStream(el);
+              el.replaceChildren(renderMarkdown(parsed.visible));
+            }
+            return true;
+          },
+        });
+      }
+      const card = handoffCard(parsed);
+      if (card) {
+        want.push({
+          key: `ho${i}`,
+          sig: `${parsed.handoffPending ? 1 : 0}:${parsed.planPending ? 1 : 0}:${parsed.planSaved ? 1 : 0}:${parsed.handoff?.status ?? ''}:${parsed.handoff?.summary ?? ''}`,
+          make: () => card,
+        });
+      }
+    } else if (s.t === 'tool') {
+      if (isSubAgentStep(s)) {
+        flush();
+        run = [s];
+        runAt = i;
+        flush();
+      } else {
+        if (!run.length) runAt = i;
+        run.push(s);
+      }
+    }
+  });
+  flush();
+
+  if (!want.length && m.text) {
+    const streaming = Boolean(m.live);
+    const parsed = formatAutonomousDisplayText(m.text);
+    if (parsed.visible) {
+      want.push({
+        key: 'x0',
+        sig: `${streaming ? 1 : 0}:${parsed.visible}`,
+        make: () => {
+          const md = h('div', { class: `md ${streaming ? 'streaming' : ''}` });
+          if (streaming) streamMarkdown(md, parsed.visible);
+          else md.append(renderMarkdown(parsed.visible));
+          return md;
+        },
+        patch: (el) => {
+          if (!el.classList.contains('md')) return false;
+          el.classList.toggle('streaming', streaming);
+          if (streaming) streamMarkdown(el, parsed.visible);
+          else {
+            endStream(el);
+            el.replaceChildren(renderMarkdown(parsed.visible));
+          }
+          return true;
+        },
+      });
+    }
+    const card = handoffCard(parsed);
+    if (card) {
+      want.push({
+        key: 'ho0',
+        sig: `${parsed.handoff?.status ?? ''}:${parsed.handoff?.summary ?? ''}:${parsed.planSaved ? 1 : 0}`,
+        make: () => card,
+      });
+    }
+  }
+
+  // Exact desktop Plan card!
+  if (m.plan && (m.plan.items.length > 0 || m.plan.asking)) {
+    const waiting = Boolean(steps.some((s) => s.t === 'tool' && (s.status === 'ask' || s.status === 'question')));
+    want.push(planPart({ state: m.plan, waits: waiting }));
+  }
+
+  return want;
 }
 
 function renderWaitBox(w: { text: string; pct: number | null; sweep: boolean }): HTMLElement {
@@ -157,97 +368,123 @@ function renderWaitBox(w: { text: string; pct: number | null; sweep: boolean }):
   );
 }
 
-function renderAgentBody(m: RemoteMsg): HTMLElement {
-  const wrap = h('div', { class: 'agent-steps' });
-  const steps = m.steps ?? [];
-  const lastTextIdx = steps.map((x) => x.t).lastIndexOf('text');
-  let toolRun: Step[] = [];
-  const flushTools = () => {
-    if (!toolRun.length) return;
-    if (toolRun.length === 1) wrap.append(toolRow(toolRun[0], noopToolHandlers));
-    else wrap.append(toolGroup(toolRun, noopToolHandlers, openToolGroups));
-    toolRun = [];
-  };
-  steps.forEach((s, idx) => {
-    if (s.t === 'text') {
-      if (!s.text?.trim() || s.hush) return;
-      flushTools();
-      const parsed = formatAutonomousDisplayText(s.text);
-      if (parsed.visible) {
-        const streaming = Boolean(m.live && idx === lastTextIdx);
-        const md = h('div', { class: `md ${streaming ? 'streaming' : ''}` });
-        md.append(renderMarkdown(parsed.visible));
-        wrap.append(md);
-      }
-      const card = handoffCard(parsed);
-      if (card) wrap.append(card);
-    } else if (s.t === 'tool') {
-      toolRun.push(s);
-    }
-  });
-  flushTools();
-  if (!wrap.childElementCount && m.text) {
-    const parsed = formatAutonomousDisplayText(m.text);
-    if (parsed.visible) {
-      const md = h('div', { class: `md ${m.live ? 'streaming' : ''}` });
-      md.append(renderMarkdown(parsed.visible));
-      wrap.append(md);
-    }
-    const card = handoffCard(parsed);
-    if (card) wrap.append(card);
+function patchWaitSlot(slot: HTMLElement, m: RemoteMsg, hasContent: boolean) {
+  const w = m.live
+    ? (snap?.wait ?? (!hasContent && !m.reasoning ? { text: 'Preparing…', pct: null, sweep: true } : null))
+    : null;
+  if (!w) {
+    if (slot.childElementCount) clear(slot);
+    return;
   }
-  return wrap;
+  const prev = slot.querySelector<HTMLElement>('.wait-box');
+  if (prev) {
+    prev.classList.toggle('sweep', w.sweep);
+    const fill = prev.querySelector<HTMLElement>('.wait-fill');
+    if (fill) fill.style.width = !w.sweep && w.pct !== null ? `${Math.max(2, Math.min(100, w.pct)).toFixed(1)}%` : '';
+    const txt = prev.querySelector<HTMLElement>('.wait-text');
+    if (txt && txt.textContent !== w.text) txt.textContent = w.text;
+    return;
+  }
+  slot.replaceChildren(renderWaitBox(w));
 }
 
-function renderMessage(m: RemoteMsg): HTMLElement {
+function renderMeta(m: RemoteMsg): HTMLElement | null {
+  const s = m.stats;
+  if (!s) return null;
+  const reuse = s.prompt_tokens > 0 && s.prefilled_tokens > 0
+    ? `${fmt((100 * s.prefilled_tokens) / Math.max(1, s.prompt_tokens))}% cached`
+    : null;
+  return h('div', { class: 'msg-meta' },
+    s.actions ? h('span', { class: 'meta-agent' }, `${s.actions} action${s.actions === 1 ? '' : 's'}${s.files_changed ? ` · ${s.files_changed} file${s.files_changed === 1 ? '' : 's'} changed` : ''}`) : null,
+    s.actions && (s.lines_added || s.lines_removed) ? h('span', { class: 'tool-delta' }, h('span', { class: 'plus' }, `+${s.lines_added ?? 0}`), h('span', { class: 'minus' }, `−${s.lines_removed ?? 0}`)) : null,
+    h('span', null, `${fmt(s.tok_s, 1)} tok/s`),
+    h('span', null, `first token ${fmt(s.ttft_ms)} ms`),
+    m.skills?.length ? h('span', { class: 'meta-skill' }, m.skills.length === 1 ? `skill: ${m.skills[0]}` : `${m.skills.length} skills`) : null,
+    reuse ? h('span', null, reuse) : null,
+    m.cancelled ? h('span', null, 'stopped') : null,
+  );
+}
+
+function buildMessagePart(m: RemoteMsg, idx: number, chatId: string): Part {
   if (m.supervisor) {
     const sv = m.supervisor;
-    const rows: HTMLElement[] = [];
-    if (sv.trigger) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Trigger: '), sv.trigger));
-    if (sv.diagnosis) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Diagnosis: '), sv.diagnosis));
-    if (sv.directive) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Directive: '), sv.directive));
-    const title = `Cloud Supervisor · ${sv.providerLabel}${sv.stageId ? ` (${sv.stageId})` : ''}`;
-    return h('div', { class: 'sup-msg-wrap' },
-      h('details', { class: 'handoff-card s-supervisor', open: true },
-        h('summary', null, icon('brain', 13), h('span', { class: 'ho-title' }, title), sv.diagnosis ? h('span', { class: 'ho-preview' }, sv.diagnosis) : null, h('span', { class: 'think-chev' }, icon('chevron', 13))),
-        h('div', { class: 'handoff-body' }, ...rows),
-      ),
-    );
+    return {
+      key: `${chatId}:sv:${idx}`,
+      sig: `${sv.at}:${sv.directive}`,
+      make: () => {
+        const rows: HTMLElement[] = [];
+        if (sv.trigger) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Trigger: '), sv.trigger));
+        if (sv.diagnosis) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Diagnosis: '), sv.diagnosis));
+        if (sv.directive) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Directive: '), sv.directive));
+        const title = `Cloud Supervisor · ${sv.providerLabel}${sv.stageId ? ` (${sv.stageId})` : ''}`;
+        return h('div', { class: 'sup-msg-wrap' },
+          h('details', { class: 'handoff-card s-supervisor', open: true },
+            h('summary', null, icon('brain', 13), h('span', { class: 'ho-title' }, title), sv.diagnosis ? h('span', { class: 'ho-preview' }, sv.diagnosis) : null, h('span', { class: 'think-chev' }, icon('chevron', 13))),
+            h('div', { class: 'handoff-body' }, ...rows),
+          ),
+        );
+      },
+    };
   }
 
   if (m.role === 'user') {
-    return h('div', { class: 'msg user' },
-      h('div', { class: 'user-col' }, h('div', { class: 'bubble' }, m.text)),
-    );
+    return {
+      key: `${chatId}:u:${idx}`,
+      sig: m.text,
+      make: () => h('div', { class: 'msg user' },
+        h('div', { class: 'user-col' }, h('div', { class: 'bubble' }, m.text)),
+      ),
+    };
   }
 
-  const body = m.agent ? renderAgentBody(m) : (() => {
-    const parsed = formatAutonomousDisplayText(m.text);
-    const box = h('div', { class: 'agent-steps' });
-    if (parsed.visible) {
-      const md = h('div', { class: `md ${m.live ? 'streaming' : ''}` });
-      md.append(renderMarkdown(parsed.visible));
-      box.append(md);
-    }
-    const card = handoffCard(parsed);
-    if (card) box.append(card);
-    return box;
-  })();
+  const sig = JSON.stringify({
+    live: m.live,
+    cancelled: m.cancelled,
+    textLen: m.text.length,
+    textTail: m.text.slice(-160),
+    rLen: m.reasoning?.length ?? 0,
+    thinkMs: m.thinkMs,
+    plan: m.plan,
+    stats: m.stats,
+    steps: (m.steps ?? []).length,
+    lastStep: m.steps?.length ? stepSig(m.steps[m.steps.length - 1]) : '',
+    wait: m.live ? snap?.wait : null,
+  });
 
-  const liveWait = m.live
-    ? (snap?.wait
-        ? renderWaitBox(snap.wait)
-        : (!body.childElementCount && !m.reasoning ? renderWaitBox({ text: 'Preparing…', pct: null, sweep: true }) : null))
-    : null;
+  const patchAssistant = (el: HTMLElement) => {
+    const thinkSlot = el.querySelector<HTMLElement>('.think-slot');
+    const body = el.querySelector<HTMLElement>('.agent-steps');
+    const waitSlot = el.querySelector<HTMLElement>('.wait-slot');
+    const metaSlot = el.querySelector<HTMLElement>('.meta-slot');
+    if (!thinkSlot || !body || !waitSlot || !metaSlot) return false;
+    patchThinkSlot(thinkSlot, m);
+    const parts = buildStepsParts(m);
+    settle(body, parts);
+    patchWaitSlot(waitSlot, m, parts.length > 0);
+    const meta = renderMeta(m);
+    if (meta) metaSlot.replaceChildren(meta);
+    else if (metaSlot.childElementCount) clear(metaSlot);
+    return true;
+  };
 
-  return h('div', { class: 'msg assistant' },
-    h('div', { class: 'avatar' }, logo(24)),
-    h('div', { class: 'msg-body' },
-      h('div', { class: 'think-slot' }, renderThink(m)),
-      body,
-      liveWait,
-    ),
-  );
+  return {
+    key: `${chatId}:a:${idx}`,
+    sig,
+    make: () => {
+      const el = h('div', { class: 'msg assistant' },
+        h('div', { class: 'avatar' }, logo(24)),
+        h('div', { class: 'msg-body' },
+          h('div', { class: 'think-slot' }),
+          h('div', { class: 'agent-steps' }),
+          h('div', { class: 'wait-slot' }),
+          h('div', { class: 'meta-slot' }),
+        ),
+      );
+      patchAssistant(el);
+      return el;
+    },
+    patch: patchAssistant,
+  };
 }
 
 function renderProjectBarEl(st: ProjectState, chatId: string): HTMLElement {
@@ -298,14 +535,14 @@ function renderProjectBarEl(st: ProjectState, chatId: string): HTMLElement {
         ? h('button', {
             class: 'btn btn-sm btn-ghost',
             type: 'button',
-            onclick: () => { stagesOpen = !stagesOpen; renderApp(true); },
+            onclick: () => { stagesOpen = !stagesOpen; renderApp(); },
           }, icon('lines', 13), stagesOpen ? 'Hide' : `Stages (${st.stages.length})`)
         : null,
       h('button', {
         class: 'btn btn-sm btn-ghost',
         type: 'button',
         title: 'View PROGRESS.md',
-        onclick: () => { progressModalOpen = true; renderApp(true); },
+        onclick: () => { progressModalOpen = true; renderApp(); },
       }, icon('doc', 13), 'Progress'),
       st.stages.length && st.phase !== 'done'
         ? h('button', {
@@ -348,43 +585,6 @@ function renderProjectBarEl(st: ProjectState, chatId: string): HTMLElement {
   return h('div', { class: 'project-bar' }, head, listEl);
 }
 
-// Persistent shell elements so typing in the composer is NEVER interrupted by SSE updates!
-let appRoot: HTMLElement | null = null;
-let sideListEl: HTMLElement | null = null;
-let headTitleEl: HTMLElement | null = null;
-let ctxBtnEl: HTMLButtonElement | null = null;
-let transcriptEl: HTMLElement | null = null;
-let msgsEl: HTMLElement | null = null;
-let projectBarSlot: HTMLElement | null = null;
-let composeInput: HTMLTextAreaElement | null = null;
-let sendBtn: HTMLButtonElement | null = null;
-let modalSlot: HTMLElement | null = null;
-
-function makeSmallRingSvg(frac: number): SVGSVGElement {
-  const r = 7;
-  const circ = 2 * Math.PI * r;
-  const ring = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  ring.setAttribute('viewBox', '0 0 18 18');
-  ring.setAttribute('width', '16');
-  ring.setAttribute('height', '16');
-  ring.setAttribute('class', 'ring');
-  ring.innerHTML = `<circle cx="9" cy="9" r="${r}" class="ring-bg"/><circle cx="9" cy="9" r="${r}" class="ring-fg" stroke-dasharray="${(Math.max(0.005, frac) * circ).toFixed(2)} ${circ.toFixed(2)}" transform="rotate(-90 9 9)"/>`;
-  return ring;
-}
-
-function makeBigRingSvg(frac: number): SVGSVGElement {
-  const size = 92;
-  const r = (size - 8) / 2;
-  const circ = 2 * Math.PI * r;
-  const big = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  big.setAttribute('viewBox', `0 0 ${size} ${size}`);
-  big.setAttribute('width', String(size));
-  big.setAttribute('height', String(size));
-  big.setAttribute('class', `ctx-ring ${frac >= 0.95 ? 'full' : frac >= 0.8 ? 'warn' : ''}`);
-  big.innerHTML = `<circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-bg" stroke-width="8"/><circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-fg" stroke-width="8" stroke-dasharray="${(Math.max(0.003, frac) * circ).toFixed(2)} ${circ.toFixed(2)}" transform="rotate(-90 ${size / 2} ${size / 2})"/>`;
-  return big;
-}
-
 function renderCtxDialog(): HTMLElement {
   const active = snap?.activeChat;
   const total = snap?.ctxRoom || 65536;
@@ -407,7 +607,7 @@ function renderCtxDialog(): HTMLElement {
   return h('div', {
     class: 'remote-modal-bg',
     onclick: (e: Event) => {
-      if (e.target === e.currentTarget) { ctxModalOpen = false; renderApp(true); }
+      if (e.target === e.currentTarget) { ctxModalOpen = false; renderApp(); }
     },
   },
     h('div', { class: 'card remote-ctx-dialog' },
@@ -416,7 +616,7 @@ function renderCtxDialog(): HTMLElement {
         h('button', {
           class: 'btn btn-sm btn-ghost',
           type: 'button',
-          onclick: () => { ctxModalOpen = false; renderApp(true); },
+          onclick: () => { ctxModalOpen = false; renderApp(); },
         }, icon('close', 14)),
       ),
       h('div', { class: 'remote-ctx-body' },
@@ -440,7 +640,7 @@ function renderCtxDialog(): HTMLElement {
           disabled: !canCompact,
           onclick: () => {
             ctxModalOpen = false;
-            renderApp(true);
+            renderApp();
             void postAction({ type: 'compact', chatId: active?.id });
           },
         }, icon('compress', 14), 'Compact chat'),
@@ -448,6 +648,19 @@ function renderCtxDialog(): HTMLElement {
     ),
   );
 }
+
+// Persistent shell elements so typing & open accordions are NEVER interrupted by SSE updates!
+let appRoot: HTMLElement | null = null;
+let sideListEl: HTMLElement | null = null;
+let headTitleEl: HTMLElement | null = null;
+let ctxBtnEl: HTMLButtonElement | null = null;
+let transcriptEl: HTMLElement | null = null;
+let msgsEl: HTMLElement | null = null;
+let projectBarSlot: HTMLElement | null = null;
+let composeInput: HTMLTextAreaElement | null = null;
+let sendBtn: HTMLButtonElement | null = null;
+let modalSlot: HTMLElement | null = null;
+let lastProjectBarSig = '';
 
 function mountShell() {
   if (appRoot) return;
@@ -478,11 +691,12 @@ function mountShell() {
   );
 
   headTitleEl = h('div', { class: 'remote-chat-title' }, 'LocalMaxxer');
+  // Use exact desktop `.ctx-meter` class so `.ring-bg` and `.ring-fg` draw the crisp green/amber/red circle!
   ctxBtnEl = h('button', {
-    class: 'ctx-btn remote-ctx-btn',
+    class: 'ctx-meter remote-ctx-btn',
     type: 'button',
     title: 'Context & model details',
-    onclick: () => { ctxModalOpen = !ctxModalOpen; renderApp(true); },
+    onclick: () => { ctxModalOpen = !ctxModalOpen; renderApp(); },
   }, makeSmallRingSvg(0), h('span', null, '0 / 64K')) as HTMLButtonElement;
 
   const chatHead = h('div', { class: 'chat-head' },
@@ -554,11 +768,7 @@ function mountShell() {
   shell.append(appRoot, modalSlot);
 }
 
-function fmtCtx(n: number): string {
-  return n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}K` : String(n);
-}
-
-function renderApp(force = false) {
+function renderApp() {
   mountShell();
   if (!snap) return;
 
@@ -568,7 +778,7 @@ function renderApp(force = false) {
   const active = snap.activeChat;
   const proj = active?.autonomous ? hydrateProjectState(active.autonomous) : null;
 
-  // Header & composer controls (lightweight, always safe to update)
+  // Header & context ring
   headTitleEl!.textContent = active?.title || 'LocalMaxxer';
   if (ctxBtnEl) {
     const used = active?.ctxUsed ?? snap.ctxUsed ?? 0;
@@ -609,11 +819,12 @@ function renderApp(force = false) {
     ),
   ));
 
-  // Project bar
-  if (proj && active) {
-    projectBarSlot!.replaceChildren(renderProjectBarEl(proj, active.id));
-  } else {
-    clear(projectBarSlot!);
+  // Project bar (only re-render when stage state changes so taps never glitch)
+  const pSig = proj ? `${active?.id}:${proj.phase}:${proj.activeIndex}:${proj.totalRollovers}:${proj.facts.length}:${snap.busy}:${snap.supBusy}:${stagesOpen}:${proj.lastNote ?? ''}` : '';
+  if (pSig !== lastProjectBarSig) {
+    lastProjectBarSig = pSig;
+    if (proj && active) projectBarSlot!.replaceChildren(renderProjectBarEl(proj, active.id));
+    else clear(projectBarSlot!);
   }
 
   // Modals (Context & Model dialog or PROGRESS.md viewer)
@@ -627,7 +838,7 @@ function renderApp(force = false) {
       h('div', {
         class: 'remote-modal-bg',
         onclick: (e: Event) => {
-          if (e.target === e.currentTarget) { progressModalOpen = false; renderApp(true); }
+          if (e.target === e.currentTarget) { progressModalOpen = false; renderApp(); }
         },
       },
         h('div', { class: 'card remote-modal' },
@@ -636,47 +847,45 @@ function renderApp(force = false) {
             h('button', {
               class: 'btn btn-sm btn-ghost',
               type: 'button',
-              onclick: () => { progressModalOpen = false; renderApp(true); },
+              onclick: () => { progressModalOpen = false; renderApp(); },
             }, icon('close', 14), 'Close'),
           ),
           body,
         ),
       ),
     );
-  } else {
+  } else if (modalSlot!.childElementCount) {
     clear(modalSlot!);
   }
 
-  // Transcript diff check so we don't thrash DOM needlessly
-  const sig = JSON.stringify({
-    id: active?.id,
-    summaryUpTo: active?.summaryUpTo,
-    wait: snap.wait,
-    msgs: active?.messages,
-  });
-  if (!force && sig === lastRenderedSig) return;
-  lastRenderedSig = sig;
-
+  // Smooth in-place transcript reconciliation using desktop's `settle()`!
   const wasAtBottom = transcriptEl
     ? transcriptEl.scrollHeight - transcriptEl.scrollTop - transcriptEl.clientHeight < 90
     : true;
 
+  const chatId = active?.id ?? 'none';
   if (!active || !active.messages.length) {
-    msgsEl!.replaceChildren(
-      h('div', { class: 'remote-empty' },
+    settle(msgsEl!, [{
+      key: 'empty',
+      sig: 'empty',
+      make: () => h('div', { class: 'remote-empty' },
         logo(40),
         h('div', null, 'Send a message to start or steer LocalMaxxer from your phone.'),
       ),
-    );
+    }]);
   } else {
-    const nodes: HTMLElement[] = [];
+    const parts: Part[] = [];
     active.messages.forEach((m, idx) => {
       if (active.summary && idx === active.summaryUpTo) {
-        nodes.push(h('div', { class: 'sum-divider' }, h('span', null, 'Earlier messages were compacted into a summary')));
+        parts.push({
+          key: `${chatId}:sum:${idx}`,
+          sig: 'sum',
+          make: () => h('div', { class: 'sum-divider' }, h('span', null, 'Earlier messages were compacted into a summary')),
+        });
       }
-      if (!m.auto) nodes.push(renderMessage(m));
+      if (!m.auto) parts.push(buildMessagePart(m, idx, chatId));
     });
-    msgsEl!.replaceChildren(...nodes);
+    settle(msgsEl!, parts);
   }
 
   if (transcriptEl && wasAtBottom) {
@@ -687,7 +896,7 @@ function renderApp(force = false) {
 function renderLockScreen(status: AuthStatus) {
   appRoot = null;
   clear(shell);
-  let errEl = h('div', { class: 'remote-err' });
+  const errEl = h('div', { class: 'remote-err' });
 
   if (!status.requiresPassword) {
     shell.append(
@@ -788,7 +997,7 @@ async function checkAuthAndBoot() {
     const sRes = await fetch('/api/state', { cache: 'no-store' });
     if (sRes.ok) {
       snap = (await sRes.json()) as RemoteSnapshot;
-      renderApp(true);
+      renderApp();
     }
   } catch {
     // will sync via SSE

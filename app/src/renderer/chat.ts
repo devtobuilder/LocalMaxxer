@@ -411,11 +411,20 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           live: m.live,
           cancelled: m.cancelled,
           agent: m.agent,
+          plan: m.plan,
+          stats: m.stats,
+          skills: m.skills,
           steps: m.steps ? m.steps.slice(isLatest ? -40 : -20).map((s) => compactStepForRemote(s, isLatest)) : undefined,
           supervisor: m.supervisor,
         };
       }),
     } : null;
+    const delegateTasks = (devicesUi?.snapshot().tasks ?? []).slice(-12).map((t) => ({
+      ...t,
+      prompt: t.prompt.length > 300 ? `${t.prompt.slice(0, 300)}…` : t.prompt,
+      thinking: t.thinking.length > 600 ? `${t.thinking.slice(0, 600)}…` : t.thinking,
+      output: t.output.length > 1500 ? `${t.output.slice(0, 1500)}…` : t.output,
+    }));
     return {
       updatedAt: Date.now(),
       theme: document.documentElement.dataset.theme === 'light' ? 'light' as const : 'dark' as const,
@@ -430,6 +439,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       activeChatId: activeChat?.id ?? null,
       chats: visibleChats,
       activeChat,
+      delegateTasks,
     };
   }
 
@@ -444,12 +454,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       remoteLastSync = performance.now();
       void window.lmx.remotePublishSnapshot(buildRemoteSnapshot());
     };
-    if (immediate || now - remoteLastSync >= 350) {
+    if (immediate || now - remoteLastSync >= 90) {
       sendNow();
       return;
     }
     if (remoteSyncTimer === null) {
-      remoteSyncTimer = window.setTimeout(sendNow, Math.max(80, 350 - (now - remoteLastSync)));
+      remoteSyncTimer = window.setTimeout(sendNow, Math.max(30, 90 - (now - remoteLastSync)));
     }
   }
 
