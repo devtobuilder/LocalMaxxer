@@ -3742,6 +3742,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   async function consultCloudSupervisor(chat: Chat, triggerReason: string, manual: boolean): Promise<'steered' | 'paused' | 'failed'> {
     if (!chat.autonomous || supBusy) return 'failed';
     const cur = activeStage(chat.autonomous);
+    if (cur) {
+      cur.zeroEditRollovers = 0;
+      cur.sameTestFailRollovers = 0;
+      cur.rolloversWithoutNewBest = 0;
+      cur.rolloversSinceSupervisor = 0;
+    }
     const req = buildSupervisorRequest(chat, chat.autonomous, triggerReason, manual);
     if (!cur || !req) return 'failed';
 
@@ -3834,6 +3840,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       existing.phase = existing.stages.length ? 'running' : 'planning';
       existing.lastNote = undefined;
       existing.updatedAt = Date.now();
+      const curExisting = activeStage(existing);
+      if (curExisting) {
+        curExisting.zeroEditRollovers = 0;
+        curExisting.sameTestFailRollovers = 0;
+        curExisting.rolloversWithoutNewBest = 0;
+        curExisting.rolloversSinceSupervisor = 0;
+      }
       persist();
       await saveAutonomousToDisk(chat);
       renderProjectBar();
@@ -3905,6 +3918,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     chat.autonomous.lastNote = undefined;
     chat.autonomous.updatedAt = Date.now();
     const cur = activeStage(chat.autonomous);
+    if (cur) {
+      cur.zeroEditRollovers = 0;
+      cur.sameTestFailRollovers = 0;
+      cur.rolloversWithoutNewBest = 0;
+      cur.rolloversSinceSupervisor = 0;
+    }
     chat.messages.push({
       role: 'user',
       auto: true,
@@ -4133,15 +4152,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       persist();
       void saveAutonomousToDisk(chat);
       const esc = shouldEscalateToSupervisor(tracked, supStatus?.config);
-      if (esc.shouldPause) {
-        chat.autonomous = { ...tracked, phase: 'paused', lastNote: esc.reason, updatedAt: Date.now() };
-        void saveAutonomousToDisk(chat);
-        void window.lmx.keepAwake(false);
-        persist();
-        toast(esc.reason || 'Paused after repeated stalled rollovers.');
-        renderAll();
-        return false;
-      }
       if (esc.shouldEscalate && !supBusy) {
         void consultCloudSupervisor(chat, esc.reason || 'stage stalled', false).then((outcome) => {
           if (outcome === 'paused') return;
@@ -4287,19 +4297,16 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       chat.autonomous = recordRolloverTelemetry(applyStepHarvestToProject(chat.autonomous, harvest), harvest, steps, msg.text);
       chat.autonomous.totalRollovers += 1;
       const cur = activeStage(chat.autonomous);
+    if (cur) {
+      cur.zeroEditRollovers = 0;
+      cur.sameTestFailRollovers = 0;
+      cur.rolloversWithoutNewBest = 0;
+      cur.rolloversSinceSupervisor = 0;
+    }
       if (cur) cur.rollovers += 1;
       void saveAutonomousToDisk(chat);
       renderProjectBar();
       const esc = shouldEscalateToSupervisor(chat.autonomous, supStatus?.config);
-      if (esc.shouldPause) {
-        chat.autonomous = { ...chat.autonomous, phase: 'paused', lastNote: esc.reason, updatedAt: Date.now() };
-        void saveAutonomousToDisk(chat);
-        void window.lmx.keepAwake(false);
-        persist();
-        toast(esc.reason || 'Paused after repeated stalled rollovers.');
-        renderAll();
-        return false;
-      }
       if (esc.shouldEscalate && !supBusy && did && hops < maxHops) {
         void consultCloudSupervisor(chat, esc.reason || 'stage stalled', false).then((outcome) => {
           if (outcome === 'paused') return;

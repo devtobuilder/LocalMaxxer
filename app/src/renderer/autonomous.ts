@@ -641,6 +641,7 @@ export function recordRolloverTelemetry(state: ProjectState, harvest: StepHarves
     let lastTestSignature = s.lastTestSignature;
     let bestFailCount = s.bestFailCount;
     let rolloversWithoutNewBest = s.rolloversWithoutNewBest ?? 0;
+    let improvedBest = false;
     if (testSig) {
       if (lastTestSignature && lastTestSignature === testSig) sameTestFailRollovers += 1;
       else {
@@ -649,6 +650,7 @@ export function recordRolloverTelemetry(state: ProjectState, harvest: StepHarves
       }
       if (failCount != null && failCount > 0) {
         if (bestFailCount == null || failCount < bestFailCount) {
+          improvedBest = bestFailCount != null;
           bestFailCount = failCount;
           rolloversWithoutNewBest = 0;
         } else {
@@ -665,7 +667,7 @@ export function recordRolloverTelemetry(state: ProjectState, harvest: StepHarves
       lastTestSignature,
       bestFailCount,
       rolloversWithoutNewBest,
-      rolloversSinceSupervisor: (s.rolloversSinceSupervisor ?? 0) + 1,
+      rolloversSinceSupervisor: improvedBest ? 0 : (s.rolloversSinceSupervisor ?? 0) + 1,
     };
   });
   return { ...state, stages, updatedAt: Date.now() };
@@ -707,11 +709,8 @@ export function shouldEscalateToSupervisor(
   if (!stallReason) return { shouldEscalate: false };
 
   if (calls >= maxCalls) {
-    return {
-      shouldEscalate: false,
-      shouldPause: true,
-      reason: `Paused on ${cur.id} (${cur.title}): still stalled after ${calls} Cloud Supervisor intervention${calls === 1 ? '' : 's'} (${stallReason}). Click Ask Supervisor or send guidance to continue.`,
-    };
+    // Budget for this stage is exhausted: never auto-pause an overnight run; let the local agent keep working.
+    return { shouldEscalate: false };
   }
 
   return { shouldEscalate: true, reason: stallReason };
