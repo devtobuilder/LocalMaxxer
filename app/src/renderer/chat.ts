@@ -371,17 +371,46 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         busy: Boolean(active && active.chat === x),
       };
     });
+    const compactStepForRemote = (s: Step, isLatest: boolean): Step => {
+      if (s.t === 'text') return s;
+      const cap = isLatest ? 1200 : 280;
+      const out: Step = { ...s };
+      if (out.detail && out.detail.length > cap) out.detail = `${out.detail.slice(0, cap)}…`;
+      if (out.live && out.live.length > 400) out.live = `${out.live.slice(0, 400)}…`;
+      if (out.args) {
+        const slimArgs: Record<string, string> = {};
+        for (const [k, v] of Object.entries(out.args)) {
+          slimArgs[k] = typeof v === 'string' && v.length > 260 ? `${v.slice(0, 260)}…` : v;
+        }
+        out.args = slimArgs;
+      }
+      return out;
+    };
+    const visibleMsgs = c && !c.jobId ? c.messages.filter((m) => !m.auto).slice(-24) : [];
     const activeChat = c && !c.jobId ? {
       id: c.id,
       title: c.title || 'New chat',
       folder: c.folder,
-      summary: c.summary,
-      summaryUpTo: c.summaryUpTo,
+      summary: c.summary ? c.summary.slice(0, 1200) : undefined,
+      summaryUpTo: undefined,
       ctxUsed: c.ctxUsed ?? 0,
       autoMode: Boolean(c.autoMode),
       autonomous: c.autonomous,
       progressMarkdown: c.autonomous ? renderProgressMarkdown(c.autonomous) : undefined,
-      messages: c.messages.slice(-60),
+      messages: visibleMsgs.map((m, idx) => {
+        const isLatest = idx === visibleMsgs.length - 1;
+        return {
+          role: m.role,
+          text: m.text.length > (isLatest ? 24_000 : 8_000) ? `${m.text.slice(0, isLatest ? 24_000 : 8_000)}…` : m.text,
+          reasoning: m.reasoning ? (m.reasoning.length > (isLatest ? 4000 : 1200) ? `${m.reasoning.slice(0, isLatest ? 4000 : 1200)}…` : m.reasoning) : undefined,
+          thinkMs: m.thinkMs,
+          live: m.live,
+          cancelled: m.cancelled,
+          agent: m.agent,
+          steps: m.steps ? m.steps.slice(isLatest ? -40 : -20).map((s) => compactStepForRemote(s, isLatest)) : undefined,
+          supervisor: m.supervisor,
+        };
+      }),
     } : null;
     return {
       updatedAt: Date.now(),
