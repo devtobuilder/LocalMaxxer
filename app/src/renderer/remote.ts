@@ -30,6 +30,7 @@ interface RemoteSnapshot {
   ctxRoom: number;
   ctxUsed: number;
   busy: boolean;
+  wait?: { text: string; pct: number | null; sweep: boolean } | null;
   supBusy: boolean;
   supReady: boolean;
   autoModeOn: boolean;
@@ -147,9 +148,19 @@ function renderThink(m: RemoteMsg): HTMLElement | null {
   return d;
 }
 
+function renderWaitBox(w: { text: string; pct: number | null; sweep: boolean }): HTMLElement {
+  const fill = h('span', { class: 'wait-fill' });
+  if (!w.sweep && w.pct !== null) fill.style.width = `${Math.max(2, Math.min(100, w.pct)).toFixed(1)}%`;
+  return h('div', { class: `wait-box ${w.sweep ? 'sweep' : ''}` },
+    h('span', { class: 'wait-bar' }, fill),
+    h('span', { class: 'wait-text' }, w.text),
+  );
+}
+
 function renderAgentBody(m: RemoteMsg): HTMLElement {
   const wrap = h('div', { class: 'agent-steps' });
   const steps = m.steps ?? [];
+  const lastTextIdx = steps.map((x) => x.t).lastIndexOf('text');
   let toolRun: Step[] = [];
   const flushTools = () => {
     if (!toolRun.length) return;
@@ -157,13 +168,14 @@ function renderAgentBody(m: RemoteMsg): HTMLElement {
     else wrap.append(toolGroup(toolRun, noopToolHandlers, openToolGroups));
     toolRun = [];
   };
-  for (const s of steps) {
+  steps.forEach((s, idx) => {
     if (s.t === 'text') {
-      if (!s.text?.trim() || s.hush) continue;
+      if (!s.text?.trim() || s.hush) return;
       flushTools();
       const parsed = formatAutonomousDisplayText(s.text);
       if (parsed.visible) {
-        const md = h('div', { class: 'md' });
+        const streaming = Boolean(m.live && idx === lastTextIdx);
+        const md = h('div', { class: `md ${streaming ? 'streaming' : ''}` });
         md.append(renderMarkdown(parsed.visible));
         wrap.append(md);
       }
@@ -172,12 +184,12 @@ function renderAgentBody(m: RemoteMsg): HTMLElement {
     } else if (s.t === 'tool') {
       toolRun.push(s);
     }
-  }
+  });
   flushTools();
   if (!wrap.childElementCount && m.text) {
     const parsed = formatAutonomousDisplayText(m.text);
     if (parsed.visible) {
-      const md = h('div', { class: 'md' });
+      const md = h('div', { class: `md ${m.live ? 'streaming' : ''}` });
       md.append(renderMarkdown(parsed.visible));
       wrap.append(md);
     }
@@ -213,7 +225,7 @@ function renderMessage(m: RemoteMsg): HTMLElement {
     const parsed = formatAutonomousDisplayText(m.text);
     const box = h('div', { class: 'agent-steps' });
     if (parsed.visible) {
-      const md = h('div', { class: 'md' });
+      const md = h('div', { class: `md ${m.live ? 'streaming' : ''}` });
       md.append(renderMarkdown(parsed.visible));
       box.append(md);
     }
@@ -222,11 +234,18 @@ function renderMessage(m: RemoteMsg): HTMLElement {
     return box;
   })();
 
+  const liveWait = m.live
+    ? (snap?.wait
+        ? renderWaitBox(snap.wait)
+        : (!body.childElementCount && !m.reasoning ? renderWaitBox({ text: 'Preparing…', pct: null, sweep: true }) : null))
+    : null;
+
   return h('div', { class: 'msg assistant' },
     h('div', { class: 'avatar' }, logo(24)),
     h('div', { class: 'msg-body' },
       h('div', { class: 'think-slot' }, renderThink(m)),
       body,
+      liveWait,
     ),
   );
 }
@@ -632,6 +651,7 @@ function renderApp(force = false) {
   const sig = JSON.stringify({
     id: active?.id,
     summaryUpTo: active?.summaryUpTo,
+    wait: snap.wait,
     msgs: active?.messages,
   });
   if (!force && sig === lastRenderedSig) return;
