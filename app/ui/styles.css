@@ -560,6 +560,11 @@ button:active:not(:disabled), .chip:active:not(:disabled) { transform: scale(0.9
 .sup-badge.bad { background: color-mix(in srgb, var(--bad) 18%, transparent); color: var(--bad); }
 .sup-prov-sub { color: var(--muted); font-size: 11.5px; line-height: 1.4; }
 .sup-prov-acts { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
+.rem-input { background: var(--bg); border: 1px solid var(--line-2); border-radius: 8px; padding: 6px 10px; font-size: 13px; color: var(--text); min-width: 210px; }
+.rem-input-sm { min-width: 90px; width: 96px; }
+.rem-row-inline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.rem-url { color: var(--accent-text); font-weight: 550; text-decoration: none; word-break: break-all; }
+.rem-url:hover { text-decoration: underline; }
 .handoff-card .ho-title { font-weight: 550; flex: none; color: var(--text); }
 .handoff-card .ho-preview { flex: 1; min-width: 0; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .handoff-card .think-chev { margin-left: auto; flex: none; color: var(--muted); transition: transform 0.2s var(--ease); }

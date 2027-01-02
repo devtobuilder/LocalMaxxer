@@ -40,7 +40,7 @@ import { ThemePref, setThemePref, themePref } from './theme.js';
 import * as store from './store.js';
 import { SkillUse, createSkills } from './skills.js';
 import { COMPACT_ASK, GO_ON, GO_ON_TOOLS, WRAP_UP, charsOf, lastPart, plainNotes, sound, summaryNote, digest, budget, type Pace } from './compact.js';
-import type { SupervisorConfig, SupervisorProvider, SupervisorReviewRequest, SupervisorStatus, SupervisorTurnSnapshot } from './api.js';
+import type { RemoteAccessStatus, RemoteAuthMode, RemoteTunnelMode, SupervisorConfig, SupervisorProvider, SupervisorReviewRequest, SupervisorStatus, SupervisorTurnSnapshot } from './api.js';
 import {
   type ProjectStage,
   type ProjectState,
@@ -302,6 +302,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let supBusy = false;
   let supTesting: SupervisorProvider | null = null;
   let supRefreshing = false;
+  let remoteStatus: RemoteAccessStatus | null = null;
+  let remoteSyncTimer: number | null = null;
+  let remoteLastSync = 0;
   const browsers = new Map<string, BrowserInfo>();
   let browserFor = '';
   function syncBrowser() {
@@ -342,6 +345,129 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       renderProjectBar();
     }
   });
+  void window.lmx.remoteStatus().then((s) => {
+    if (s) {
+      remoteStatus = s;
+      if (s.server.listening) scheduleRemoteSync(true);
+    }
+  });
+
+  function buildRemoteSnapshot() {
+    const c = current;
+    const m = model();
+    const room = c && m ? roomFor(c, m) : contextLen();
+    const visibleChats = chats.filter((x) => !x.jobId).slice(0, 40).map((x) => {
+      const st = x.autonomous;
+      const cur = st ? activeStage(st) : null;
+      const stageLabel = st
+        ? (st.phase === 'done' ? `Complete · ${st.stages.length}/${st.stages.length}` : cur ? `${cur.id}/${st.stages.length} · ${cur.title}` : st.phase)
+        : undefined;
+      return {
+        id: x.id,
+        title: x.title || 'New chat',
+        updated: x.updated,
+        hasAutonomous: Boolean(st),
+        stageLabel,
+        busy: Boolean(active && active.chat === x),
+      };
+    });
+    const activeChat = c && !c.jobId ? {
+      id: c.id,
+      title: c.title || 'New chat',
+      folder: c.folder,
+      summary: c.summary,
+      summaryUpTo: c.summaryUpTo,
+      ctxUsed: c.ctxUsed ?? 0,
+      autoMode: Boolean(c.autoMode),
+      autonomous: c.autonomous,
+      progressMarkdown: c.autonomous ? renderProgressMarkdown(c.autonomous) : undefined,
+      messages: c.messages.slice(-60),
+    } : null;
+    return {
+      updatedAt: Date.now(),
+      theme: document.documentElement.dataset.theme === 'light' ? 'light' as const : 'dark' as const,
+      modelName: m ? short(m) : '',
+      ctxRoom: room,
+      ctxUsed: c?.ctxUsed ?? 0,
+      busy: Boolean(active),
+      supBusy,
+      supReady: Boolean(supStatus?.ready),
+      autoModeOn: chatAuto(),
+      activeChatId: activeChat?.id ?? null,
+      chats: visibleChats,
+      activeChat,
+    };
+  }
+
+  function scheduleRemoteSync(immediate = false) {
+    if (!remoteStatus?.server.listening) return;
+    const now = performance.now();
+    const sendNow = () => {
+      if (remoteSyncTimer !== null) {
+        window.clearTimeout(remoteSyncTimer);
+        remoteSyncTimer = null;
+      }
+      remoteLastSync = performance.now();
+      void window.lmx.remotePublishSnapshot(buildRemoteSnapshot());
+    };
+    if (immediate || now - remoteLastSync >= 350) {
+      sendNow();
+      return;
+    }
+    if (remoteSyncTimer === null) {
+      remoteSyncTimer = window.setTimeout(sendNow, Math.max(80, 350 - (now - remoteLastSync)));
+    }
+  }
+
+  function handleRemoteAction(action: any) {
+    if (!action || typeof action !== 'object') return;
+    const byId = (id?: string) => (id ? chats.find((x) => x.id === id) ?? current : current);
+    if (action.type === 'select_chat' && typeof action.chatId === 'string') {
+      const target = chats.find((x) => x.id === action.chatId);
+      if (target) {
+        if (view !== 'chat') showView('chat');
+        openChat(target);
+      }
+    } else if (action.type === 'new_chat') {
+      if (view !== 'chat') showView('chat');
+      if (typeof action.autonomous === 'boolean') autoModeOn = action.autonomous;
+      newChat();
+    } else if (action.type === 'toggle_autonomous') {
+      autoModeOn = Boolean(action.on);
+      if (current) current.autoMode = autoModeOn;
+      renderControls();
+    } else if (action.type === 'stop') {
+      if (active) stop();
+    } else if (action.type === 'pause_autonomous') {
+      const target = byId(action.chatId);
+      if (target) pauseAutonomousProject(target);
+    } else if (action.type === 'resume_autonomous') {
+      const target = byId(action.chatId);
+      if (target) {
+        if (current !== target) openChat(target);
+        resumeAutonomousProject(target);
+      }
+    } else if (action.type === 'ask_supervisor') {
+      const target = byId(action.chatId);
+      const cur = target?.autonomous ? activeStage(target.autonomous) : null;
+      if (target && target.autonomous && !active && !supBusy) {
+        void consultCloudSupervisor(target, `Remote supervisor review requested on ${cur?.id ?? 'active stage'}`, true);
+      }
+    } else if (action.type === 'send_message' && typeof action.text === 'string' && action.text.trim()) {
+      if (view !== 'chat') showView('chat');
+      if (action.chatId && current?.id !== action.chatId) {
+        const target = chats.find((x) => x.id === action.chatId);
+        if (target) openChat(target);
+      }
+      if (typeof action.autonomous === 'boolean') {
+        autoModeOn = action.autonomous;
+        if (current) current.autoMode = autoModeOn;
+      }
+      input.value = action.text.trim();
+      void submit();
+    }
+    scheduleRemoteSync(true);
+  }
   interface Task { id: string; title: string; kind: 'agent' | 'shell'; started: number; ended?: number; state: string; chatId?: string; actions?: number; files?: number; added?: number; removed?: number; exit?: number }
   const tasks = new Map<string, Task>();
   let view: 'chat' | 'models' | 'job' | 'image' | 'clip' = 'chat';
@@ -2280,6 +2406,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['about', 'info', 'Version & Updates'],
     ['model', 'memory', 'Model & memory'],
     ['supervisor', 'brain', 'Cloud Supervisor'],
+    ['remote', 'globe', 'Remote Access'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
     ['privacy', 'lock', 'Privacy & security'],
@@ -2690,6 +2817,184 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           ),
         );
       })()),
+      sec('remote', 'globe', 'Remote Access', (() => {
+        const srv = remoteStatus?.server;
+        const tun = remoteStatus?.tunnel;
+        const setSrv = async (patch: Record<string, unknown>) => {
+          const next = await window.lmx.remoteServerConfig(patch);
+          if (next) {
+            remoteStatus = next;
+            if (next.server.listening) scheduleRemoteSync(true);
+            renderModels();
+          }
+        };
+        const setTun = async (patch: Record<string, unknown>) => {
+          const next = await window.lmx.remoteTunnelConfig(patch);
+          if (next) {
+            remoteStatus = next;
+            renderModels();
+          }
+        };
+
+        const portInput = h('input', {
+          class: 'rem-input rem-input-sm',
+          type: 'number',
+          min: '1024',
+          max: '65535',
+          value: String(srv?.port ?? 18420),
+          onchange: () => void setSrv({ port: Number(portInput.value) || 18420 }),
+        }) as HTMLInputElement;
+
+        const emailsInput = h('input', {
+          class: 'rem-input',
+          type: 'text',
+          placeholder: 'Optional: you@example.com',
+          value: (srv?.allowedEmails ?? []).join(', '),
+          onchange: () => void setSrv({ allowedEmails: emailsInput.value.split(',').map((x) => x.trim()).filter(Boolean) }),
+        }) as HTMLInputElement;
+
+        const pwInput = h('input', {
+          class: 'rem-input',
+          type: 'password',
+          placeholder: srv?.hasPassword ? '•••••••• (set — type to replace)' : 'Set remote password',
+        }) as HTMLInputElement;
+
+        const hostInput = h('input', {
+          class: 'rem-input',
+          type: 'text',
+          placeholder: 'lm.yourdomain.com',
+          value: tun?.customHostname ?? '',
+          onchange: () => void setTun({ customHostname: hostInput.value }),
+        }) as HTMLInputElement;
+
+        const tokInput = h('input', {
+          class: 'rem-input',
+          type: 'password',
+          placeholder: tun?.hasToken ? '•••••••• (token saved — paste to replace)' : 'Paste Cloudflare Tunnel token',
+        }) as HTMLInputElement;
+
+        const tunBadgeCls = !tun ? 'warn' : tun.state === 'running' ? 'ok' : tun.state === 'error' ? 'bad' : 'warn';
+        const tunBadgeText = !tun ? 'Checking…'
+          : tun.state === 'running' ? 'Online'
+          : tun.state === 'reconnecting' ? `Reconnecting (${tun.reconnects})`
+          : tun.state === 'starting' ? 'Connecting…'
+          : tun.state === 'error' ? 'Error'
+          : 'Stopped';
+
+        return h('div', { class: 'card set-card' },
+          setRow('Remote Web Access', 'Control LocalMaxxer from your phone or browser using the exact same chat UI. Binds strictly to 127.0.0.1 and syncs live over SSE.',
+            h('button', {
+              class: `switch ${srv?.enabled ? 'on' : ''}`, role: 'switch', 'aria-checked': String(Boolean(srv?.enabled)), type: 'button',
+              onclick: () => void setSrv({ enabled: !srv?.enabled }),
+            }, h('span', { class: 'knob' }))),
+          setRow('Local port', 'Loopback port (`127.0.0.1`) that your Cloudflare Named Tunnel points to.',
+            h('div', { class: 'rem-row-inline' }, portInput, srv?.listening ? h('a', { class: 'rem-url', href: '#', onclick: (e: Event) => { e.preventDefault(); void window.lmx.openLink(srv.localUrl); } }, srv.localUrl) : null)),
+          setRow('Authentication', 'Protect public access with Cloudflare Access (Zero Trust), a LocalMaxxer password, or both.',
+            select([
+              { value: 'cloudflare_access', label: 'Cloudflare Access (Zero Trust)', sub: 'Requires Cf-Access login at Cloudflare edge — no separate app password needed' },
+              { value: 'password', label: 'Built-in password', sub: 'Scrypt password + signed HttpOnly session cookie' },
+              { value: 'both', label: 'Cloudflare Access or password', sub: 'Accepts either Cloudflare Access or signed password session' },
+            ], srv?.authMode ?? 'cloudflare_access', (v) => void setSrv({ authMode: v as RemoteAuthMode }), { cls: 'sel-plain', width: 290 })),
+          (srv?.authMode ?? 'cloudflare_access') !== 'password'
+            ? setRow('Allowed emails (optional)', 'Restrict Cloudflare Access to specific email(s), comma-separated. Leave blank to trust your Cloudflare Access policy.', emailsInput)
+            : null,
+          (srv?.authMode ?? 'cloudflare_access') !== 'cloudflare_access'
+            ? setRow('Remote password', srv?.hasPassword ? 'Password is saved (scrypt hashed).' : 'Set a password before starting a public tunnel.',
+                h('div', { class: 'rem-row-inline' },
+                  pwInput,
+                  h('button', {
+                    class: 'btn btn-sm btn-ghost',
+                    type: 'button',
+                    onclick: async () => {
+                      if (!pwInput.value.trim()) return;
+                      const next = await window.lmx.remoteSetPassword(pwInput.value);
+                      pwInput.value = '';
+                      if (next) { remoteStatus = next; toast('Remote password saved.'); renderModels(); }
+                    },
+                  }, 'Save'),
+                  srv?.hasPassword ? h('button', {
+                    class: 'btn btn-sm btn-ghost',
+                    type: 'button',
+                    onclick: async () => {
+                      const next = await window.lmx.remoteRevokeSessions();
+                      if (next) { remoteStatus = next; toast('All remote phone sessions revoked.'); renderModels(); }
+                    },
+                  }, 'Revoke sessions') : null,
+                ))
+            : null,
+          setRow('Cloudflare Tunnel mode', 'Use a Named Tunnel on your own domain for a permanent URL that never times out or rotates.',
+            select([
+              { value: 'named', label: 'Permanent Custom Domain (Named Tunnel)', sub: 'Never times out or rotates URL (e.g. lm.yourdomain.com)' },
+              { value: 'quick', label: 'Quick Tunnel (temporary *.trycloudflare.com)', sub: 'Zero setup, temporary URL' },
+            ], tun?.mode ?? 'named', (v) => void setTun({ mode: v as RemoteTunnelMode }), { cls: 'sel-plain', width: 300 })),
+          (tun?.mode ?? 'named') === 'named'
+            ? setRow('Custom hostname', 'Public Hostname configured in Cloudflare Zero Trust pointing to `http://127.0.0.1:<port>`.', hostInput)
+            : null,
+          (tun?.mode ?? 'named') === 'named'
+            ? setRow('Cloudflare Tunnel token', tun?.hasToken ? 'Token saved (OS-encrypted via safeStorage).' : 'Copy the token from Cloudflare Zero Trust → Networks → Tunnels.',
+                h('div', { class: 'rem-row-inline' },
+                  tokInput,
+                  h('button', {
+                    class: 'btn btn-sm btn-ghost',
+                    type: 'button',
+                    onclick: async () => {
+                      if (!tokInput.value.trim()) return;
+                      const next = await window.lmx.remoteTunnelSetToken(tokInput.value);
+                      tokInput.value = '';
+                      if (next) { remoteStatus = next; toast('Cloudflare Tunnel token saved.'); renderModels(); }
+                    },
+                  }, 'Save token'),
+                ))
+            : null,
+          setRow('Auto-start tunnel with LocalMaxxer', 'Keep your permanent URL online automatically whenever LocalMaxxer is open.',
+            h('button', {
+              class: `switch ${tun?.autoStart ? 'on' : ''}`, role: 'switch', 'aria-checked': String(Boolean(tun?.autoStart)), type: 'button',
+              onclick: () => void setTun({ autoStart: !tun?.autoStart }),
+            }, h('span', { class: 'knob' }))),
+          h('div', { class: 'sup-status-grid' },
+            h('div', { class: 'sup-prov-card' },
+              h('div', { class: 'sup-prov-head' },
+                h('span', null, 'Cloudflare Tunnel'),
+                h('span', { class: `sup-badge ${tunBadgeCls}` }, tunBadgeText),
+              ),
+              h('div', { class: 'sup-prov-sub' },
+                tun?.error ? tun.error
+                  : tun?.url ? h('a', { class: 'rem-url', href: '#', onclick: (e: Event) => { e.preventDefault(); void window.lmx.openLink(tun.url!); } }, tun.url)
+                  : tun?.cloudflaredInstalled ? `cloudflared ready · ${srv?.connectedClients ?? 0} phone client(s) connected`
+                  : 'cloudflared not found — install with `winget install Cloudflare.cloudflared`',
+              ),
+              h('div', { class: 'sup-prov-acts' },
+                tun?.state === 'running' || tun?.state === 'starting' || tun?.state === 'reconnecting'
+                  ? h('button', {
+                      class: 'btn btn-sm btn-ghost',
+                      type: 'button',
+                      onclick: async () => {
+                        const res = await window.lmx.remoteTunnelStop();
+                        if (res) { remoteStatus = { server: res.server, tunnel: res.tunnel }; renderModels(); }
+                      },
+                    }, 'Stop Tunnel')
+                  : h('button', {
+                      class: 'btn btn-sm btn-primary',
+                      type: 'button',
+                      disabled: !tun?.cloudflaredInstalled,
+                      onclick: async () => {
+                        const res = await window.lmx.remoteTunnelStart();
+                        if (res) {
+                          remoteStatus = { server: res.server, tunnel: res.tunnel };
+                          if (res.ok === false && res.error) toast(res.error);
+                          renderModels();
+                        }
+                      },
+                    }, 'Start Tunnel'),
+              ),
+            ),
+          ),
+          h('div', { class: 'set-note' },
+            icon('info', 14),
+            h('span', null, 'Permanent domain setup: in Cloudflare Zero Trust → Networks → Tunnels, create a tunnel, copy its token above, add Public Hostname `lm.yourdomain.com` → `http://127.0.0.1:18420`, and wrap it in a Cloudflare Access Application.'),
+          ),
+        );
+      })()),
       sec('voice', 'mic', 'Voice',
         h('div', { class: 'card set-card' },
           setRow('Voice typing', `Talk instead of typing: the mic button in the chat box turns your speech into text, fully on this ${PC}.`, select([
@@ -3064,6 +3369,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (view === 'models') renderModels();
     if (view === 'job') renderJobView();
     panel.render();
+    scheduleRemoteSync(true);
   }
 
   function openChat(c: Chat) {
@@ -5411,6 +5717,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const go = () => requestAnimationFrame(() => {
       renderQueued = false;
       if (!active) return;
+      scheduleRemoteSync(false);
       const t0 = performance.now();
       const nearBottom = transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 80;
       const slot = active.body.parentElement?.querySelector('.think-slot');
@@ -5569,6 +5876,16 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       renderControls();
       if (!tbMenu.classList.contains('hidden')) renderTbMenu();
       if (view === 'models') renderModels();
+      return;
+    }
+    if (m.type === 'remote_status' && m.status) {
+      remoteStatus = m.status as RemoteAccessStatus;
+      if (remoteStatus.server.listening) scheduleRemoteSync(true);
+      if (view === 'models') renderModels();
+      return;
+    }
+    if (m.type === 'remote_action' && m.action) {
+      handleRemoteAction(m.action);
       return;
     }
     if (m.type === 'update_progress') {
