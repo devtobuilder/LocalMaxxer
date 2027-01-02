@@ -3989,6 +3989,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       persist();
       void saveAutonomousToDisk(chat);
       const esc = shouldEscalateToSupervisor(tracked, supStatus?.config);
+      if (esc.shouldPause) {
+        chat.autonomous = { ...tracked, phase: 'paused', lastNote: esc.reason, updatedAt: Date.now() };
+        void saveAutonomousToDisk(chat);
+        void window.lmx.keepAwake(false);
+        persist();
+        toast(esc.reason || 'Paused after repeated stalled rollovers.');
+        renderAll();
+        return false;
+      }
       if (esc.shouldEscalate && !supBusy) {
         void consultCloudSupervisor(chat, esc.reason || 'stage stalled', false).then((outcome) => {
           if (outcome === 'paused') return;
@@ -4137,6 +4146,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       void saveAutonomousToDisk(chat);
       renderProjectBar();
       const esc = shouldEscalateToSupervisor(chat.autonomous, supStatus?.config);
+      if (esc.shouldPause) {
+        chat.autonomous = { ...chat.autonomous, phase: 'paused', lastNote: esc.reason, updatedAt: Date.now() };
+        void saveAutonomousToDisk(chat);
+        void window.lmx.keepAwake(false);
+        persist();
+        toast(esc.reason || 'Paused after repeated stalled rollovers.');
+        renderAll();
+        return false;
+      }
       if (esc.shouldEscalate && !supBusy && did && hops < maxHops) {
         void consultCloudSupervisor(chat, esc.reason || 'stage stalled', false).then((outcome) => {
           if (outcome === 'paused') return;
