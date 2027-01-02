@@ -392,3 +392,26 @@ test('detects oscillating test failure counts (7 -> 6 -> 7), resets stall timer 
   assert.equal(afterCap.shouldEscalate, false);
   assert.equal(Boolean(afterCap.shouldPause), false);
 });
+
+test('ignores throwaway scratch/probe scripts when counting real edits and injects anti-loop rule on stall', async () => {
+  const auto = await loadAutonomous();
+  let state = auto.setProjectStages(
+    auto.createInitialProjectState('chat_scratch', 'Build project'),
+    [{ title: 'Wire runtime', objective: 'Compile and boot', verification: 'cargo run' }],
+  );
+
+  const scratchSteps = [
+    { t: 'tool', turn: 0, name: 'write', kind: 'edit', status: 'done', path: 'tools/_s9_api_dump7.py' },
+    { t: 'tool', turn: 1, name: 'write', kind: 'edit', status: 'done', path: 'tmp_probe.py' },
+  ];
+  state = auto.recordRolloverTelemetry(state, auto.harvestStepProgress(scratchSteps), scratchSteps);
+  assert.equal(state.stages[0].zeroEditRollovers, 1);
+  assert.match(auto.buildStageSystemNote(state), /ANTI-LOOP RULE/);
+
+  // Real package file (including Python __init__.py) resets zeroEditRollovers
+  const realSteps = [
+    { t: 'tool', turn: 0, name: 'edit', kind: 'edit', status: 'done', path: 'pkg/__init__.py' },
+  ];
+  state = auto.recordRolloverTelemetry(state, auto.harvestStepProgress(realSteps), realSteps);
+  assert.equal(state.stages[0].zeroEditRollovers, 0);
+});

@@ -628,10 +628,15 @@ export function extractFailCount(sig: string | null): number | null {
   return m ? Number(m[1]) : null;
 }
 
+function isScratchFilePath(filePath: string): boolean {
+  const base = filePath.split(/[\\/]/).pop() ?? filePath;
+  return /^_[^_]|^(?:tmp|temp|scratch|probe|dump)[-_.]|\.(?:tmp|bak|log)$/i.test(base);
+}
+
 export function recordRolloverTelemetry(state: ProjectState, harvest: StepHarvest, steps?: Step[], turnText = ''): ProjectState {
   const cur = activeStage(state);
   if (!cur) return state;
-  const madeEdit = harvest.editedFiles.length > 0;
+  const madeEdit = harvest.editedFiles.some((f) => !isScratchFilePath(f));
   const testSig = extractTestSignature(steps, turnText);
   const failCount = extractFailCount(testSig);
   const stages = state.stages.map((s, idx) => {
@@ -1021,6 +1026,9 @@ export function buildStageSystemNote(state: ProjectState): string {
     [
       'Execution Rules:',
       '- Focus on completing and verifying the ACTIVE STAGE right now using your tools. Never stop to ask permission to proceed or output a "Next Steps" list and stop.',
+      ...((cur?.zeroEditRollovers ?? 0) >= 1 || (cur?.rollovers ?? 0) >= 4
+        ? ['- ANTI-LOOP RULE: You have already rolled over on this stage without finishing it. Do NOT spend this turn re-dumping APIs across the codebase or writing throwaway inspection scripts (`_probe*`, `*_dump*`). Edit the target source file directly right now and let the compiler or test runner tell you exact signature/type mismatches in one shot.']
+        : []),
       '- If an external library API, protocol, specification, or failing test disagrees with your expectation across multiple attempts, stop guessing from memory: look up the authoritative documentation or spec once (using your web/browser research tool if available, or reading the relevant local source/docs), save the verified rule in a workspace file, and apply edits directly with your file-editing tool rather than ad-hoc shell one-liners.',
       '- If you discover the project needs additional stages (e.g., extra overlays, subsystems, or assets), include them in `add_stages` inside `<stage_handoff>` so the roadmap expands dynamically.',
       '- Only stop and ask the user if you hit a genuine external blocker or ambiguity that cannot be resolved from the workspace; if so, write `QUESTION: <your question>`.',
